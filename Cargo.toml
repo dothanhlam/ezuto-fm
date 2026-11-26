@@ -1,0 +1,63 @@
+[workspace]
+members = [
+    ".",
+    "crates/ez-core",
+    "crates/ez-fs",
+    "crates/ez-tui",
+    "crates/ez-plugins",
+    "xtask",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Aslan Do"]
+
+[workspace.dependencies]
+ez-core    = { path = "crates/ez-core" }
+ez-fs      = { path = "crates/ez-fs" }
+ez-tui     = { path = "crates/ez-tui" }
+ez-plugins = { path = "crates/ez-plugins" }
+ratatui    = "0.29"
+crossterm  = "0.28"
+tokio      = { version = "1", features = ["rt", "fs", "io-util"] }
+anyhow     = "1"
+chrono     = "0.4"
+serde      = { version = "1", features = ["derive"] }
+toml       = "0.8"
+
+[workspace.lints.clippy]
+unwrap_used  = "deny"
+expect_used  = "deny"
+panic        = "deny"
+todo         = "deny"
+unreachable  = "deny"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# ── root binary ──────────────────────────────────────────────────────────────
+
+[package]
+name    = "ezuto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ez"
+path = "src/main.rs"
+
+[dependencies]
+ez-core    = { workspace = true }
+ez-fs      = { workspace = true }
+ez-tui     = { workspace = true }
+ez-plugins = { workspace = true }
+ratatui    = { workspace = true }
+crossterm  = { workspace = true }
+anyhow     = { workspace = true }
+
+[lints]
+workspace = true
