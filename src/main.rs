@@ -1,28 +1,40 @@
 use std::io::Stdout;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 
-use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    execute,
+    terminal::{disable_raw_mode, LeaveAlternateScreen},
+};
 use ez_core::theme::{cycle_theme, theme_name};
 use ez_fs::LocalFs;
 use ez_plugins::TextViewer;
-use ez_tui::{draw, load_config_theme, restore_terminal, setup_terminal, App, Modal};
+use ez_tui::{draw, load_config_theme, setup_terminal, App, Modal};
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-fn main() -> Result<()> {
-    // Parse args
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+const PAGE_STEP: usize = 10;
 
-    let left_dir = args
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.clone());
-    let right_dir = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.clone());
-    args.clear(); // avoid clippy::unused_variables
+// ── RAII terminal guard ───────────────────────────────────────────────────────
+
+struct TerminalGuard(Terminal<CrosstermBackend<Stdout>>);
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.0.backend_mut(), LeaveAlternateScreen);
+        let _ = self.0.show_cursor();
+    }
+}
+
+// ── Entry point ───────────────────────────────────────────────────────────────
+
+fn main() -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let mut args = std::env::args_os().skip(1);
+    let left_dir = args.next().map(PathBuf::from).unwrap_or_else(|| cwd.clone());
+    let right_dir = args.next().map(PathBuf::from).unwrap_or_else(|| cwd.clone());
 
     load_config_theme();
 
@@ -30,23 +42,29 @@ fn main() -> Result<()> {
     let mut app = App::new(left_dir, right_dir, source)?;
     app.register_viewer(Box::new(TextViewer));
 
-    // Panic hook: restore terminal before printing panic
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
-        original_hook(info);
-    }));
+    install_panic_hook();
 
-    let mut terminal = setup_terminal()?;
-
-    let result = run_event_loop(&mut app, &mut terminal);
-
-    restore_terminal(&mut terminal)?;
-    result
+    let mut term = TerminalGuard(setup_terminal()?);
+    run_event_loop(&mut app, &mut term.0)
+    // term.drop() restores the terminal on return or panic-unwind
 }
 
-fn run_event_loop(app: &mut App, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+fn install_panic_hook() {
+    let original = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Restore terminal before the panic message is printed
+        let _ = disable_raw_mode();
+        let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+        original(info);
+    }));
+}
+
+// ── Event loop ────────────────────────────────────────────────────────────────
+
+fn run_event_loop(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+) -> Result<()> {
     loop {
         terminal.draw(|frame| draw(frame, app))?;
 
@@ -55,86 +73,137 @@ fn run_event_loop(app: &mut App, terminal: &mut Terminal<CrosstermBackend<Stdout
         }
 
         if let Event::Key(key) = event::read()? {
-            handle_key(app, key)?;
-        }
-
-        if app.should_quit {
-            break;
+            if handle_key(app, key)?.is_break() {
+                break;
+            }
         }
     }
     Ok(())
 }
 
-fn open_with_system(path: &std::path::Path) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .spawn();
+// ── Action enum ───────────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+enum Action {
+    Quit,
+    MoveUp,
+    MoveDown,
+    MoveToTop,
+    MoveToBottom,
+    PageUp,
+    PageDown,
+    Enter,
+    GoUp,
+    SwitchPane,
+    Select,
+    ToggleHidden,
+    SelectAll,
+    PatternSelect,
+    PatternDeselect,
+    Filter,
+    CycleSort,
+    CycleTheme,
+    OpenRename,
+    OpenMkdir,
+    OpenDelete,
+    OpenCopy,
+    OpenMove,
+    ToggleTerminal,
 }
 
-fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
-    // Clear previous status message on any keypress
+fn action_for(key: KeyEvent) -> Option<Action> {
+    use KeyCode::*;
+    use KeyModifiers as KM;
+    match (key.code, key.modifiers) {
+        (Char('q'), KM::NONE) | (Char('c'), KM::CONTROL) => Some(Action::Quit),
+        (Up, _) | (Char('k'), KM::NONE) => Some(Action::MoveUp),
+        (Down, _) | (Char('j'), KM::NONE) => Some(Action::MoveDown),
+        (Home, _) => Some(Action::MoveToTop),
+        (End, _) => Some(Action::MoveToBottom),
+        (PageUp, _) => Some(Action::PageUp),
+        (PageDown, _) => Some(Action::PageDown),
+        (Enter, _) => Some(Action::Enter),
+        (Backspace, _) => Some(Action::GoUp),
+        (Tab, _) => Some(Action::SwitchPane),
+        (Char(' '), _) => Some(Action::Select),
+        (Char('.'), KM::NONE) => Some(Action::ToggleHidden),
+        (Char('*'), KM::NONE) | (Char('a'), KM::CONTROL) => Some(Action::SelectAll),
+        (Char('+'), KM::NONE) => Some(Action::PatternSelect),
+        (Char('-'), KM::NONE) => Some(Action::PatternDeselect),
+        (Char('/'), KM::NONE) => Some(Action::Filter),
+        (Char('s'), KM::CONTROL) => Some(Action::CycleSort),
+        (Char('t'), KM::CONTROL) => Some(Action::CycleTheme),
+        (Char('r'), KM::NONE) => Some(Action::OpenRename),
+        (Char('n'), KM::NONE) => Some(Action::OpenMkdir),
+        (Char('d'), KM::NONE) => Some(Action::OpenDelete),
+        (Char('c'), KM::NONE) => Some(Action::OpenCopy),
+        (Char('m'), KM::NONE) => Some(Action::OpenMove),
+        (Esc, _) => Some(Action::ToggleTerminal),
+        _ => None,
+    }
+}
+
+// ── Key handler ───────────────────────────────────────────────────────────────
+
+fn handle_key(app: &mut App, key: KeyEvent) -> Result<ControlFlow<()>> {
+    // Ignore key-release and key-repeat events (avoids Windows double-events)
+    if key.kind != KeyEventKind::Press {
+        return Ok(ControlFlow::Continue(()));
+    }
+
     app.status_msg = None;
 
-    // If a modal is open, route all keypresses to it
+    // Modal takes priority over everything
     if !matches!(app.modal, Modal::None) {
         app.handle_modal_key(key.code, key.modifiers)?;
-        return Ok(());
+        return Ok(ControlFlow::Continue(()));
     }
 
-    // Esc always toggles the active panel between Files and Terminal
-    if key.code == KeyCode::Esc {
-        let side = app.active_side;
-        app.toggle_side_mode(side);
-        return Ok(());
-    }
-
-    // If the active pane is a terminal, route all other keypresses there (except Tab)
-    if app.active_is_terminal() && key.code != KeyCode::Tab {
+    // Terminal mode: route all keys except Tab (pane switch) and Esc (exit terminal)
+    if app.active_is_terminal()
+        && key.code != KeyCode::Tab
+        && key.code != KeyCode::Esc
+    {
         app.handle_terminal_key(key.code, key.modifiers);
-        return Ok(());
+        return Ok(ControlFlow::Continue(()));
     }
 
-    match (key.code, key.modifiers) {
-        // Quit
-        (KeyCode::Char('q'), _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-            app.should_quit = true;
-        }
+    let Some(action) = action_for(key) else {
+        return Ok(ControlFlow::Continue(()));
+    };
 
-        // Navigation
-        (KeyCode::Up, _) | (KeyCode::Char('k'), _) => {
+    apply(app, action)
+}
+
+fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
+    match action {
+        Action::Quit => return Ok(ControlFlow::Break(())),
+
+        Action::MoveUp => {
             app.active_pane_mut().move_cursor_up();
         }
-        (KeyCode::Down, _) | (KeyCode::Char('j'), _) => {
+        Action::MoveDown => {
             app.active_pane_mut().move_cursor_down();
         }
-        (KeyCode::Home, _) => {
+        Action::MoveToTop => {
             app.active_pane_mut().cursor = 0;
             app.active_pane_mut().scroll_offset = 0;
         }
-        (KeyCode::End, _) => {
+        Action::MoveToBottom => {
             let last = app.active_pane().entries.len().saturating_sub(1);
             app.active_pane_mut().cursor = last;
         }
-        (KeyCode::PageUp, _) => {
-            let step = 10_usize;
+        Action::PageUp => {
             let cur = app.active_pane().cursor;
-            app.active_pane_mut().cursor = cur.saturating_sub(step);
+            app.active_pane_mut().cursor = cur.saturating_sub(PAGE_STEP);
         }
-        (KeyCode::PageDown, _) => {
-            let step = 10_usize;
+        Action::PageDown => {
             let last = app.active_pane().entries.len().saturating_sub(1);
             let cur = app.active_pane().cursor;
-            app.active_pane_mut().cursor = (cur + step).min(last);
+            app.active_pane_mut().cursor = (cur + PAGE_STEP).min(last);
         }
 
-        // Enter directory / open / view file
-        (KeyCode::Enter, _) => {
+        Action::Enter => {
             if let Some(entry) = app.active_pane().current_entry().cloned() {
                 if entry.is_dir {
                     if let Err(e) = app.navigate_into() {
@@ -144,86 +213,91 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     if let Err(e) = app.open_viewer(&entry) {
                         app.status_msg = Some(format!("[Error] {e}"));
                     }
-                } else {
-                    open_with_system(&entry.path);
+                } else if let Err(e) = open_external(&entry.path) {
+                    app.status_msg = Some(format!("[Error] {e}"));
                 }
             }
         }
 
-        // Select / deselect
-        (KeyCode::Char(' '), _) => {
-            app.active_pane_mut().toggle_select();
-            app.active_pane_mut().move_cursor_down();
-        }
-
-        // Go up
-        (KeyCode::Backspace, _) => {
+        Action::GoUp => {
             if let Err(e) = app.navigate_up() {
                 app.status_msg = Some(format!("[Error] {e}"));
             }
         }
-
-        // Switch pane
-        (KeyCode::Tab, _) => {
+        Action::SwitchPane => {
             app.switch_pane();
         }
-
-        // Toggle hidden files
-        (KeyCode::Char('.'), _) => {
+        Action::Select => {
+            app.active_pane_mut().toggle_select();
+            app.active_pane_mut().move_cursor_down();
+        }
+        Action::ToggleHidden => {
             if let Err(e) = app.toggle_hidden() {
                 app.status_msg = Some(format!("[Error] {e}"));
             }
         }
-
-        // Select all
-        (KeyCode::Char('*'), _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+        Action::SelectAll => {
             app.select_all();
         }
-
-        // Pattern select / deselect
-        (KeyCode::Char('+'), _) => {
+        Action::PatternSelect => {
             app.open_pattern_select_dialog();
         }
-        (KeyCode::Char('-'), _) => {
+        Action::PatternDeselect => {
             app.open_pattern_deselect_dialog();
         }
-
-        // Filter
-        (KeyCode::Char('/'), _) => {
+        Action::Filter => {
             app.open_filter_dialog();
         }
-
-        // Cycle sort
-        (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+        Action::CycleSort => {
             if let Err(e) = app.cycle_sort() {
                 app.status_msg = Some(format!("[Error] {e}"));
             }
         }
-
-        // Cycle theme
-        (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
+        Action::CycleTheme => {
             cycle_theme();
             app.status_msg = Some(format!("Theme: {}", theme_name()));
         }
-
-        // File operations
-        (KeyCode::Char('r'), _) => {
+        Action::OpenRename => {
             app.open_rename_dialog();
         }
-        (KeyCode::Char('n'), _) => {
+        Action::OpenMkdir => {
             app.open_mkdir_dialog();
         }
-        (KeyCode::Char('d'), _) => {
+        Action::OpenDelete => {
             app.open_delete_confirm();
         }
-        (KeyCode::Char('c'), _) => {
+        Action::OpenCopy => {
             app.open_copy_confirm();
         }
-        (KeyCode::Char('m'), _) => {
+        Action::OpenMove => {
             app.open_move_confirm();
         }
-
-        _ => {}
+        Action::ToggleTerminal => {
+            let side = app.active_side;
+            app.toggle_side_mode(side);
+        }
     }
+    Ok(ControlFlow::Continue(()))
+}
+
+// ── OS open ───────────────────────────────────────────────────────────────────
+
+fn open_external(path: &std::path::Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("open: {}", path.display()))?;
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("xdg-open: {}", path.display()))?;
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn()
+        .with_context(|| format!("start: {}", path.display()))?;
     Ok(())
 }
