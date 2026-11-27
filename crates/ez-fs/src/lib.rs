@@ -116,15 +116,37 @@ impl FileSource for LocalFs {
 
     fn copy_file(&self, from: &Path, to: &Path) -> Result<()> {
         if from.is_dir() {
-            return Err(anyhow::anyhow!(
-                "directory copy not supported: {}",
-                from.display()
-            ));
+            copy_dir_all(from, to)
+        } else {
+            std::fs::copy(from, to)
+                .with_context(|| format!("cannot copy {} → {}", from.display(), to.display()))?;
+            Ok(())
         }
-        std::fs::copy(from, to)
-            .with_context(|| format!("cannot copy {} → {}", from.display(), to.display()))?;
-        Ok(())
     }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)
+        .with_context(|| format!("cannot create directory: {}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .with_context(|| format!("cannot read directory: {}", src.display()))?
+    {
+        let entry = entry.with_context(|| "error reading directory entry")?;
+        let ty = entry.file_type().with_context(|| "cannot read file type")?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst_path)?;
+        } else {
+            std::fs::copy(entry.path(), &dst_path).with_context(|| {
+                format!(
+                    "cannot copy {} → {}",
+                    entry.path().display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn system_time_to_naive(t: SystemTime) -> Option<chrono::NaiveDateTime> {

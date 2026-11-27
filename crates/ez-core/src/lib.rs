@@ -3,6 +3,14 @@ pub mod theme;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Size,
+    Date,
+    Ext,
+}
+
 use anyhow::Result;
 use chrono::{Datelike, NaiveDateTime};
 use crossterm::event::KeyEvent;
@@ -61,6 +69,8 @@ pub struct PaneState {
     pub scroll_offset: usize,
     pub selected: HashSet<usize>,
     pub show_hidden: bool,
+    pub filter: String,
+    pub sort: SortKey,
 }
 
 impl PaneState {
@@ -72,6 +82,8 @@ impl PaneState {
             scroll_offset: 0,
             selected: HashSet::new(),
             show_hidden: false,
+            filter: String::new(),
+            sort: SortKey::Name,
         }
     }
 
@@ -100,6 +112,16 @@ impl PaneState {
         } else {
             self.selected.insert(self.cursor);
         }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.name != "..")
+            .map(|(i, _)| i)
+            .collect();
     }
 
     pub fn selected_entries(&self) -> Vec<&FileEntry> {

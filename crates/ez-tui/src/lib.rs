@@ -12,7 +12,7 @@ use crossterm::{
 };
 use ez_core::{
     theme::{EzColor, Theme},
-    FileEntry, FileSource, FileViewer, PaneState,
+    FileEntry, FileSource, FileViewer, PaneState, SortKey,
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -79,14 +79,14 @@ impl TerminalPanel {
         }
     }
 
-    pub fn run_command(&mut self) {
+    /// Returns `Some(new_cwd)` when a `cd` command succeeded, `None` otherwise.
+    pub fn run_command(&mut self) -> Option<std::path::PathBuf> {
         let cmd = self.input.trim().to_string();
         self.input.clear();
         if cmd.is_empty() {
-            return;
+            return None;
         }
 
-        // Prompt line
         let prompt = format!(
             "{}$ {}",
             self.cwd
@@ -115,12 +115,14 @@ impl TerminalPanel {
                 self.cwd.join(path)
             };
             if new_dir.is_dir() {
-                self.cwd = new_dir;
+                self.cwd = new_dir.clone();
+                self.scroll_to_bottom();
+                return Some(new_dir);
             } else {
                 self.lines.push(format!("cd: {path}: No such directory"));
+                self.scroll_to_bottom();
+                return None;
             }
-            self.scroll_to_bottom();
-            return;
         }
 
         // Execute command synchronously (note: long-running cmds will block TUI)
@@ -146,10 +148,13 @@ impl TerminalPanel {
             }
         }
         self.scroll_to_bottom();
+        None
     }
 
     fn scroll_to_bottom(&mut self) {
-        self.scroll = self.lines.len().saturating_sub(1);
+        // render clamps this via `.min(lines.len() - viewport)`, so a large
+        // value always shows the most recent output regardless of viewport size
+        self.scroll = self.lines.len();
     }
 }
 
@@ -158,19 +163,20 @@ impl TerminalPanel {
 pub enum InputAction {
     Mkdir,
     Rename { original_path: std::path::PathBuf },
+    Filter,
+    PatternSelect,
+    PatternDeselect,
 }
 
 pub enum ConfirmAction {
     Delete {
-        path: std::path::PathBuf,
+        paths: Vec<std::path::PathBuf>,
     },
     Copy {
-        from: std::path::PathBuf,
-        to: std::path::PathBuf,
+        ops: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     },
     Move {
-        from: std::path::PathBuf,
-        to: std::path::PathBuf,
+        ops: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     },
 }
 
@@ -257,29 +263,64 @@ impl App {
     }
 
     pub fn handle_terminal_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        let term = match self.active_side {
-            Side::Left => &mut self.left_term,
-            Side::Right => &mut self.right_term,
-        };
         match code {
             KeyCode::Enter => {
-                term.run_command();
+                // Scope the borrow of term so we can access pane fields after
+                let new_cwd = {
+                    let term = match self.active_side {
+                        Side::Left => &mut self.left_term,
+                        Side::Right => &mut self.right_term,
+                    };
+                    term.run_command()
+                };
+                if let Some(new_dir) = new_cwd {
+                    let side = self.active_side;
+                    {
+                        let pane = match side {
+                            Side::Left => &mut self.left_pane,
+                            Side::Right => &mut self.right_pane,
+                        };
+                        pane.current_dir = new_dir;
+                        pane.cursor = 0;
+                        pane.scroll_offset = 0;
+                        pane.selected.clear();
+                        pane.filter.clear();
+                    }
+                    let _ = self.reload_pane(side);
+                }
             }
             KeyCode::Backspace => {
+                let term = match self.active_side {
+                    Side::Left => &mut self.left_term,
+                    Side::Right => &mut self.right_term,
+                };
                 term.input.pop();
             }
             KeyCode::Char(c) => {
                 if !modifiers.contains(KeyModifiers::CONTROL)
                     && !modifiers.contains(KeyModifiers::ALT)
                 {
+                    let term = match self.active_side {
+                        Side::Left => &mut self.left_term,
+                        Side::Right => &mut self.right_term,
+                    };
                     term.input.push(c);
                 }
             }
             KeyCode::Up => {
+                let term = match self.active_side {
+                    Side::Left => &mut self.left_term,
+                    Side::Right => &mut self.right_term,
+                };
                 term.scroll = term.scroll.saturating_sub(1);
             }
             KeyCode::Down => {
-                term.scroll = (term.scroll + 1).min(term.lines.len().saturating_sub(1));
+                let term = match self.active_side {
+                    Side::Left => &mut self.left_term,
+                    Side::Right => &mut self.right_term,
+                };
+                // no upper bound here — render clamps via .min(lines.len() - viewport)
+                term.scroll = term.scroll.saturating_add(1);
             }
             _ => {}
         }
@@ -322,16 +363,51 @@ impl App {
             Side::Left => self.left_pane.show_hidden,
             Side::Right => self.right_pane.show_hidden,
         };
+        let filter = match side {
+            Side::Left => self.left_pane.filter.clone(),
+            Side::Right => self.right_pane.filter.clone(),
+        };
+        let sort_key = match side {
+            Side::Left => self.left_pane.sort,
+            Side::Right => self.right_pane.sort,
+        };
 
         let mut all = self.file_source.list_dir(&dir)?;
+
+        // Hidden files
         if !show_hidden {
-            let mut visible = Vec::new();
-            for entry in all.drain(..) {
-                if entry.name == ".." || !entry.is_hidden {
-                    visible.push(entry);
+            all.retain(|e| e.name == ".." || !e.is_hidden);
+        }
+
+        // Name filter (keeps ".." always)
+        if !filter.is_empty() {
+            let f = filter.to_lowercase();
+            all.retain(|e| e.name == ".." || e.name.to_lowercase().contains(&f));
+        }
+
+        // Sort: ".." stays at index 0, then dirs before files, then by sort_key
+        if all.len() > 1 {
+            all[1..].sort_by(|a, b| {
+                match (a.is_dir, b.is_dir) {
+                    (true, false) => return std::cmp::Ordering::Less,
+                    (false, true) => return std::cmp::Ordering::Greater,
+                    _ => {}
                 }
-            }
-            all = visible;
+                match sort_key {
+                    SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    SortKey::Ext => {
+                        let ea = a.path.extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let eb = b.path.extension()
+                            .map(|e| e.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        ea.cmp(&eb).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }
+                    SortKey::Size => a.size.cmp(&b.size),
+                    SortKey::Date => a.modified.cmp(&b.modified),
+                }
+            });
         }
 
         let pane = match side {
@@ -357,6 +433,7 @@ impl App {
         self.active_pane_mut().cursor = 0;
         self.active_pane_mut().scroll_offset = 0;
         self.active_pane_mut().selected.clear();
+        self.active_pane_mut().filter.clear();
         let side = self.active_side;
         self.reload_pane(side)
     }
@@ -371,6 +448,7 @@ impl App {
         self.active_pane_mut().cursor = 0;
         self.active_pane_mut().scroll_offset = 0;
         self.active_pane_mut().selected.clear();
+        self.active_pane_mut().filter.clear();
         let side = self.active_side;
         self.reload_pane(side)
     }
@@ -416,52 +494,161 @@ impl App {
     }
 
     pub fn open_delete_confirm(&mut self) {
-        if let Some(entry) = self.active_pane().current_entry() {
-            if entry.name != ".." {
-                let name = entry.name.clone();
-                self.modal = Modal::Confirm {
-                    title: "Delete".to_string(),
-                    message: format!("Delete \"{}\"?", name),
-                    action: ConfirmAction::Delete {
-                        path: entry.path.clone(),
-                    },
-                };
-            }
+        let paths: Vec<std::path::PathBuf> = if !self.active_pane().selected.is_empty() {
+            self.active_pane()
+                .selected_entries()
+                .into_iter()
+                .filter(|e| e.name != "..")
+                .map(|e| e.path.clone())
+                .collect()
+        } else if let Some(e) = self.active_pane().current_entry() {
+            if e.name != ".." { vec![e.path.clone()] } else { vec![] }
+        } else {
+            vec![]
+        };
+        if paths.is_empty() {
+            return;
         }
+        let message = if paths.len() == 1 {
+            format!(
+                "Delete \"{}\"?",
+                paths[0].file_name().unwrap_or_default().to_string_lossy()
+            )
+        } else {
+            format!("Delete {} items?", paths.len())
+        };
+        self.modal = Modal::Confirm {
+            title: "Delete".to_string(),
+            message,
+            action: ConfirmAction::Delete { paths },
+        };
     }
 
     pub fn open_copy_confirm(&mut self) {
-        if let Some(entry) = self.active_pane().current_entry() {
-            if entry.name != ".." {
-                let from = entry.path.clone();
-                let name = entry.name.clone();
-                let dest_dir = self.inactive_pane().current_dir.clone();
-                let to = dest_dir.join(&name);
-                let dest_short = short_path(&dest_dir);
-                self.modal = Modal::Confirm {
-                    title: "Copy".to_string(),
-                    message: format!("Copy \"{}\" → {}?", name, dest_short),
-                    action: ConfirmAction::Copy { from, to },
-                };
-            }
+        let dest_dir = self.inactive_pane().current_dir.clone();
+        let ops: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            if !self.active_pane().selected.is_empty() {
+                self.active_pane()
+                    .selected_entries()
+                    .into_iter()
+                    .filter(|e| e.name != "..")
+                    .map(|e| (e.path.clone(), dest_dir.join(&e.name)))
+                    .collect()
+            } else if let Some(e) = self.active_pane().current_entry() {
+                if e.name != ".." {
+                    vec![(e.path.clone(), dest_dir.join(&e.name))]
+                } else {
+                    vec![]
+                }
+            } else {
+                vec![]
+            };
+        if ops.is_empty() {
+            return;
         }
+        let dest_short = short_path(&dest_dir);
+        let message = if ops.len() == 1 {
+            format!(
+                "Copy \"{}\" → {}?",
+                ops[0].0.file_name().unwrap_or_default().to_string_lossy(),
+                dest_short
+            )
+        } else {
+            format!("Copy {} items → {}?", ops.len(), dest_short)
+        };
+        self.modal = Modal::Confirm {
+            title: "Copy".to_string(),
+            message,
+            action: ConfirmAction::Copy { ops },
+        };
     }
 
     pub fn open_move_confirm(&mut self) {
-        if let Some(entry) = self.active_pane().current_entry() {
-            if entry.name != ".." {
-                let from = entry.path.clone();
-                let name = entry.name.clone();
-                let dest_dir = self.inactive_pane().current_dir.clone();
-                let to = dest_dir.join(&name);
-                let dest_short = short_path(&dest_dir);
-                self.modal = Modal::Confirm {
-                    title: "Move".to_string(),
-                    message: format!("Move \"{}\" → {}?", name, dest_short),
-                    action: ConfirmAction::Move { from, to },
-                };
-            }
+        let dest_dir = self.inactive_pane().current_dir.clone();
+        let ops: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+            if !self.active_pane().selected.is_empty() {
+                self.active_pane()
+                    .selected_entries()
+                    .into_iter()
+                    .filter(|e| e.name != "..")
+                    .map(|e| (e.path.clone(), dest_dir.join(&e.name)))
+                    .collect()
+            } else if let Some(e) = self.active_pane().current_entry() {
+                if e.name != ".." {
+                    vec![(e.path.clone(), dest_dir.join(&e.name))]
+                } else {
+                    vec![]
+                }
+            } else {
+                vec![]
+            };
+        if ops.is_empty() {
+            return;
         }
+        let dest_short = short_path(&dest_dir);
+        let message = if ops.len() == 1 {
+            format!(
+                "Move \"{}\" → {}?",
+                ops[0].0.file_name().unwrap_or_default().to_string_lossy(),
+                dest_short
+            )
+        } else {
+            format!("Move {} items → {}?", ops.len(), dest_short)
+        };
+        self.modal = Modal::Confirm {
+            title: "Move".to_string(),
+            message,
+            action: ConfirmAction::Move { ops },
+        };
+    }
+
+    pub fn select_all(&mut self) {
+        self.active_pane_mut().select_all();
+    }
+
+    pub fn open_filter_dialog(&mut self) {
+        let current = self.active_pane().filter.clone();
+        self.modal = Modal::Input {
+            title: "Filter  (empty = clear)".to_string(),
+            value: current,
+            action: InputAction::Filter,
+        };
+    }
+
+    pub fn open_pattern_select_dialog(&mut self) {
+        self.modal = Modal::Input {
+            title: "Select pattern  (* = any chars)".to_string(),
+            value: String::new(),
+            action: InputAction::PatternSelect,
+        };
+    }
+
+    pub fn open_pattern_deselect_dialog(&mut self) {
+        self.modal = Modal::Input {
+            title: "Deselect pattern".to_string(),
+            value: String::new(),
+            action: InputAction::PatternDeselect,
+        };
+    }
+
+    pub fn cycle_sort(&mut self) -> Result<()> {
+        let new_sort = match self.active_pane().sort {
+            SortKey::Name => SortKey::Size,
+            SortKey::Size => SortKey::Date,
+            SortKey::Date => SortKey::Ext,
+            SortKey::Ext => SortKey::Name,
+        };
+        self.active_pane_mut().sort = new_sort;
+        let sort_label = match new_sort {
+            SortKey::Name => "Name",
+            SortKey::Size => "Size",
+            SortKey::Date => "Date",
+            SortKey::Ext => "Ext",
+        };
+        let side = self.active_side;
+        self.reload_pane(side)?;
+        self.status_msg = Some(format!("Sort: {sort_label}"));
+        Ok(())
     }
 
     pub fn register_viewer(&mut self, viewer: Box<dyn FileViewer>) {
@@ -559,7 +746,9 @@ impl App {
                 match modal {
                     Modal::Input { value, action, .. } => {
                         let val = value.trim().to_string();
-                        if !val.is_empty() {
+                        // Filter allows empty value (clears the filter)
+                        let allow_empty = matches!(action, InputAction::Filter);
+                        if !val.is_empty() || allow_empty {
                             if let Err(e) = self.execute_input_action(&val, action) {
                                 self.status_msg = Some(format!("[Error] {e}"));
                             }
@@ -624,32 +813,83 @@ impl App {
                 let side = self.active_side;
                 self.reload_pane(side)?;
             }
+            InputAction::Filter => {
+                let side = self.active_side;
+                self.active_pane_mut().filter = value.to_string();
+                self.reload_pane(side)?;
+                if value.is_empty() {
+                    self.status_msg = Some("Filter cleared".to_string());
+                }
+            }
+            InputAction::PatternSelect => {
+                let matches: Vec<usize> = {
+                    let pane = self.active_pane();
+                    pane.entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.name != ".." && pattern_matches(value, &e.name))
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                let n = matches.len();
+                for i in matches {
+                    self.active_pane_mut().selected.insert(i);
+                }
+                self.status_msg = Some(format!("{n} items selected"));
+            }
+            InputAction::PatternDeselect => {
+                let to_remove: Vec<usize> = {
+                    let pane = self.active_pane();
+                    pane.selected
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            pane.entries
+                                .get(i)
+                                .map_or(false, |e| pattern_matches(value, &e.name))
+                        })
+                        .collect()
+                };
+                let n = to_remove.len();
+                for i in to_remove {
+                    self.active_pane_mut().selected.remove(&i);
+                }
+                self.status_msg = Some(format!("{n} items deselected"));
+            }
         }
         Ok(())
     }
 
     fn execute_confirm_action(&mut self, action: ConfirmAction) -> Result<()> {
         match action {
-            ConfirmAction::Delete { path } => {
-                self.file_source.delete(&path)?;
+            ConfirmAction::Delete { paths } => {
+                for path in &paths {
+                    self.file_source.delete(path)?;
+                }
                 let side = self.active_side;
+                self.active_pane_mut().selected.clear();
                 self.reload_pane(side)?;
             }
-            ConfirmAction::Copy { from, to } => {
-                self.file_source.copy_file(&from, &to)?;
+            ConfirmAction::Copy { ops } => {
+                for (from, to) in &ops {
+                    self.file_source.copy_file(from, to)?;
+                }
                 let inactive = match self.active_side {
                     Side::Left => Side::Right,
                     Side::Right => Side::Left,
                 };
                 self.reload_pane(inactive)?;
             }
-            ConfirmAction::Move { from, to } => {
-                self.file_source.rename(&from, &to)?;
+            ConfirmAction::Move { ops } => {
+                for (from, to) in &ops {
+                    self.file_source.rename(from, to)?;
+                }
                 let active = self.active_side;
                 let inactive = match active {
                     Side::Left => Side::Right,
                     Side::Right => Side::Left,
                 };
+                self.active_pane_mut().selected.clear();
                 self.reload_pane(active)?;
                 self.reload_pane(inactive)?;
             }
@@ -773,10 +1013,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let fkeys = [
         ("r", "Rename"),
         ("n", "Mkdir"),
-        ("d", "Delete"),
+        ("d", "Del"),
         ("c", "Copy"),
         ("m", "Move"),
         ("Spc", "Sel"),
+        ("*", "SelAll"),
+        ("+", "SelPat"),
+        ("/", "Filter"),
+        ("^S", "Sort"),
         ("Esc", "Term"),
         ("^T", "Theme"),
         ("q", "Quit"),
@@ -1059,8 +1303,12 @@ fn render_pane(frame: &mut Frame, area: Rect, pane: &PaneState, active: bool, t:
         ])
         .split(inner);
 
-    // Path
-    let path_str = short_path(&pane.current_dir);
+    // Path (with filter indicator if active)
+    let path_str = if pane.filter.is_empty() {
+        short_path(&pane.current_dir)
+    } else {
+        format!("{}  [~{}]", short_path(&pane.current_dir), pane.filter)
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(
             path_str,
@@ -1071,7 +1319,7 @@ fn render_pane(frame: &mut Frame, area: Rect, pane: &PaneState, active: bool, t:
 
     // Column headers
     let col_widths = col_layout(chunks[2].width as usize);
-    let header_line = build_header_line(&col_widths, t);
+    let header_line = build_header_line(&col_widths, t, pane.sort);
     frame.render_widget(Paragraph::new(header_line), chunks[1]);
 
     // File list
@@ -1136,28 +1384,31 @@ fn col_layout(available: usize) -> ColWidths {
     }
 }
 
-fn build_header_line(w: &ColWidths, t: Theme) -> Line<'static> {
+fn build_header_line(w: &ColWidths, t: Theme, sort: SortKey) -> Line<'static> {
+    let mark = |key: SortKey, label: &str| -> String {
+        if sort == key { format!("{label}▲") } else { label.to_string() }
+    };
     Line::from(vec![
         Span::raw(" "),
         Span::styled(
-            pad_right("Name", w.name),
+            pad_right(&mark(SortKey::Name, "Name"), w.name),
             Style::default()
                 .fg(ec(t.col_header))
-                .add_modifier(Modifier::BOLD),
+                .add_modifier(if sort == SortKey::Name { Modifier::BOLD } else { Modifier::empty() }),
         ),
         Span::raw(" "),
         Span::styled(
-            pad_right("Ext", w.ext),
+            pad_right(&mark(SortKey::Ext, "Ext"), w.ext),
             Style::default().fg(ec(t.col_header)),
         ),
         Span::raw(" "),
         Span::styled(
-            pad_left("Size", w.size),
+            pad_left(&mark(SortKey::Size, "Size"), w.size),
             Style::default().fg(ec(t.col_header)),
         ),
         Span::raw(" "),
         Span::styled(
-            pad_right("Modified", w.date),
+            pad_right(&mark(SortKey::Date, "Modified"), w.date),
             Style::default().fg(ec(t.col_header)),
         ),
         Span::raw(" "),
@@ -1391,6 +1642,45 @@ fn pad_left(s: &str, width: usize) -> String {
     } else {
         format!("{}{s}", " ".repeat(width - chars_count))
     }
+}
+
+// ── Glob pattern matching ─────────────────────────────────────────────────────
+
+/// Simple glob: `*` matches any sequence of characters.
+/// Case-insensitive. No other special characters.
+fn pattern_matches(pattern: &str, name: &str) -> bool {
+    let p = pattern.to_lowercase();
+    let n = name.to_lowercase();
+    if p == "*" {
+        return true;
+    }
+    let segments: Vec<&str> = p.split('*').collect();
+    if segments.len() == 1 {
+        return n == p;
+    }
+    let mut pos = 0_usize;
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            // No leading `*`: segment must match at the start
+            if !n.starts_with(seg.as_ref() as &str) {
+                return false;
+            }
+            pos = seg.len();
+        } else if i == segments.len() - 1 && !p.ends_with('*') {
+            // No trailing `*`: segment must match at the end
+            if !n[pos..].ends_with(seg.as_ref() as &str) {
+                return false;
+            }
+        } else if let Some(found) = n[pos..].find(seg.as_ref() as &str) {
+            pos += found + seg.len();
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 // ── Extension trait for FileEntry date format ─────────────────────────────────

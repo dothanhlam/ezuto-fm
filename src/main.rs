@@ -65,6 +65,18 @@ fn run_event_loop(app: &mut App, terminal: &mut Terminal<CrosstermBackend<Stdout
     Ok(())
 }
 
+fn open_with_system(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     // Clear previous status message on any keypress
     app.status_msg = None;
@@ -133,7 +145,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
                         app.status_msg = Some(format!("[Error] {e}"));
                     }
                 } else {
-                    let _ = std::process::Command::new("open").arg(&entry.path).spawn();
+                    open_with_system(&entry.path);
                 }
             }
         }
@@ -159,6 +171,31 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         // Toggle hidden files
         (KeyCode::Char('.'), _) => {
             if let Err(e) = app.toggle_hidden() {
+                app.status_msg = Some(format!("[Error] {e}"));
+            }
+        }
+
+        // Select all
+        (KeyCode::Char('*'), _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+            app.select_all();
+        }
+
+        // Pattern select / deselect
+        (KeyCode::Char('+'), _) => {
+            app.open_pattern_select_dialog();
+        }
+        (KeyCode::Char('-'), _) => {
+            app.open_pattern_deselect_dialog();
+        }
+
+        // Filter
+        (KeyCode::Char('/'), _) => {
+            app.open_filter_dialog();
+        }
+
+        // Cycle sort
+        (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+            if let Err(e) = app.cycle_sort() {
                 app.status_msg = Some(format!("[Error] {e}"));
             }
         }
