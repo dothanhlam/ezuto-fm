@@ -1020,7 +1020,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ("/", "Filter"),
         ("^S", "Sort"),
         ("Esc", "Term"),
-        ("^T", "Theme"),
+        ("t", "Theme"),
         ("q", "Quit"),
     ];
     let mut fkey_spans: Vec<Span> = vec![Span::raw(" ")];

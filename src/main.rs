@@ -132,7 +132,7 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('-'), KM::NONE) => Some(Action::PatternDeselect),
         (Char('/'), KM::NONE) => Some(Action::Filter),
         (Char('s'), KM::CONTROL) => Some(Action::CycleSort),
-        (Char('t'), KM::CONTROL) => Some(Action::CycleTheme),
+        (Char('t'), KM::NONE) => Some(Action::CycleTheme),
         (Char('r'), KM::NONE) => Some(Action::OpenRename),
         (Char('n'), KM::NONE) => Some(Action::OpenMkdir),
         (Char('d'), KM::NONE) => Some(Action::OpenDelete),
