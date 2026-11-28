@@ -1,5 +1,5 @@
 mod config;
-pub use config::load_config_theme;
+pub use config::{load_config_theme, save_config_theme};
 
 use std::io::{self, Stdout};
 use std::path::Path;
@@ -939,7 +939,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "─── File Manager '84 (Rust) ───",
+            "─── dual-pane file manager ───",
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(format!(" {time_str} "), Style::default().fg(ec(t.title))),
@@ -978,10 +978,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     // ── Status bar ───────────────────────────────────────────────────────────
     let status_text = match &app.status_msg {
-        Some(msg) => Line::from(Span::styled(
-            format!(" {msg}"),
-            Style::default().fg(Color::LightRed),
-        )),
+        Some(msg) => {
+            let is_error = msg.starts_with("[Error]") || msg.starts_with("[err]");
+            Line::from(Span::styled(
+                format!(" {msg}"),
+                Style::default().fg(if is_error { Color::LightRed } else { ec(t.title) }),
+            ))
+        }
         None => {
             let pane = app.active_pane();
             let n = pane.entries.len();

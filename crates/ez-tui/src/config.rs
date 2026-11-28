@@ -28,3 +28,15 @@ pub fn load_config_theme() {
         let _ = ez_core::theme::set_theme_by_name(&name);
     }
 }
+
+/// Writes the current theme name to `~/.config/ez/theme.toml`.
+/// Silently does nothing on any I/O error.
+pub fn save_config_theme(name: &str) {
+    if let Some(path) = config_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let content = format!("active = \"{name}\"\n");
+        let _ = std::fs::write(&path, content);
+    }
+}

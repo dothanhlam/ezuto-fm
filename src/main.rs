@@ -11,7 +11,7 @@ use crossterm::{
 use ez_core::theme::{cycle_theme, theme_name};
 use ez_fs::LocalFs;
 use ez_plugins::TextViewer;
-use ez_tui::{draw, load_config_theme, setup_terminal, App, Modal};
+use ez_tui::{draw, load_config_theme, save_config_theme, setup_terminal, App, Modal};
 use ratatui::{backend::CrosstermBackend, Terminal};
 
 const PAGE_STEP: usize = 10;
@@ -255,7 +255,9 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
         }
         Action::CycleTheme => {
             cycle_theme();
-            app.status_msg = Some(format!("Theme: {}", theme_name()));
+            let name = theme_name();
+            save_config_theme(name);
+            app.status_msg = Some(format!("Theme: {name}"));
         }
         Action::OpenRename => {
             app.open_rename_dialog();
