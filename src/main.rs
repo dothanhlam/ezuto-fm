@@ -324,16 +324,33 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
 // ── OS open ───────────────────────────────────────────────────────────────────
 
 fn open_external(path: &std::path::Path) -> Result<()> {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
     #[cfg(target_os = "macos")]
-    std::process::Command::new("open")
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("open: {}", path.display()))?;
+    {
+        // Use .output() to capture stderr so macOS error noise doesn't reach the
+        // terminal. Check exit code and surface a short message via our status bar.
+        let out = std::process::Command::new("open")
+            .arg(path)
+            .output()
+            .with_context(|| format!("open: {}", path.display()))?;
+        if !out.status.success() {
+            return Err(anyhow::anyhow!("No application found for '{fname}'"));
+        }
+    }
     #[cfg(target_os = "linux")]
-    std::process::Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("xdg-open: {}", path.display()))?;
+    {
+        let out = std::process::Command::new("xdg-open")
+            .arg(path)
+            .output()
+            .with_context(|| format!("xdg-open: {}", path.display()))?;
+        if !out.status.success() {
+            return Err(anyhow::anyhow!("No application found for '{fname}'"));
+        }
+    }
     #[cfg(target_os = "windows")]
     std::process::Command::new("cmd")
         .args(["/C", "start", ""])
