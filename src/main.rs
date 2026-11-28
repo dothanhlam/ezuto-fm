@@ -280,7 +280,15 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
             app.toggle_side_mode(side);
         }
         Action::ConnectSsh => {
-            app.open_connect_ssh_dialog();
+            let is_ssh = match app.active_side {
+                ez_tui::Side::Left => app.left_source.source_label().is_some(),
+                ez_tui::Side::Right => app.right_source.source_label().is_some(),
+            };
+            if is_ssh {
+                app.disconnect_ssh_pane();
+            } else {
+                app.open_connect_ssh_dialog();
+            }
         }
     }
     Ok(ControlFlow::Continue(()))

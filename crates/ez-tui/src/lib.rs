@@ -14,7 +14,7 @@ use ez_core::{
     theme::{EzColor, Theme},
     FileEntry, FileSource, FileViewer, PaneState, SortKey,
 };
-use ez_fs::SshFs;
+use ez_fs::{LocalFs, SshFs};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -645,6 +645,35 @@ impl App {
         self.reload_pane(side)?;
         self.status_msg = Some(format!("Connected: {label}"));
         Ok(())
+    }
+
+    pub fn disconnect_ssh_pane(&mut self) {
+        let cwd = std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let side = self.active_side;
+        match side {
+            Side::Left => {
+                self.left_source = Box::new(LocalFs);
+                self.left_pane.current_dir = cwd;
+                self.left_pane.cursor = 0;
+                self.left_pane.scroll_offset = 0;
+                self.left_pane.selected.clear();
+                self.left_pane.filter.clear();
+            }
+            Side::Right => {
+                self.right_source = Box::new(LocalFs);
+                self.right_pane.current_dir = cwd;
+                self.right_pane.cursor = 0;
+                self.right_pane.scroll_offset = 0;
+                self.right_pane.selected.clear();
+                self.right_pane.filter.clear();
+            }
+        }
+        if let Err(e) = self.reload_pane(side) {
+            self.status_msg = Some(format!("[Error] {e}"));
+        } else {
+            self.status_msg = Some("Disconnected (back to local)".to_string());
+        }
     }
 
     pub fn open_filter_dialog(&mut self) {
