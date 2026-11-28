@@ -108,6 +108,7 @@ enum Action {
     OpenCopy,
     OpenMove,
     ToggleTerminal,
+    ToggleTree,
     ConnectSsh,
 }
 
@@ -139,6 +140,7 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('c'), KM::NONE) => Some(Action::OpenCopy),
         (Char('m'), KM::NONE) => Some(Action::OpenMove),
         (Char('@'), KM::NONE) => Some(Action::ConnectSsh),
+        (Char('\\'), KM::NONE) => Some(Action::ToggleTree),
         (Esc, _) => Some(Action::ToggleTerminal),
         _ => None,
     }
@@ -166,6 +168,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<ControlFlow<()>> {
         && key.code != KeyCode::Esc
     {
         app.handle_terminal_key(key.code, key.modifiers);
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    // Tree mode: route navigation keys; \\ exits back to file mode
+    if app.active_is_tree()
+        && key.code != KeyCode::Tab
+        && key.code != KeyCode::Char('\\')
+    {
+        app.handle_tree_key(key.code);
         return Ok(ControlFlow::Continue(()));
     }
 
@@ -278,6 +289,13 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
         Action::ToggleTerminal => {
             let side = app.active_side;
             app.toggle_side_mode(side);
+        }
+        Action::ToggleTree => {
+            if app.active_is_tree() {
+                app.exit_tree_mode();
+            } else {
+                app.enter_tree_mode();
+            }
         }
         Action::ConnectSsh => {
             let is_ssh = match app.active_side {

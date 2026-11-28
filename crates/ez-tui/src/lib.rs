@@ -1,6 +1,9 @@
 mod config;
 pub use config::{load_config_theme, save_config_theme};
 
+mod tree;
+pub use tree::{TreeState, build_tree_nodes};
+
 use std::io::{self, Stdout};
 use std::path::Path;
 
@@ -61,6 +64,7 @@ pub enum Side {
 pub enum SideMode {
     Files,
     Terminal,
+    Tree,
 }
 
 pub struct TerminalPanel {
@@ -217,6 +221,8 @@ pub struct App {
     pub right_mode: SideMode,
     pub left_term: TerminalPanel,
     pub right_term: TerminalPanel,
+    pub left_tree: TreeState,
+    pub right_tree: TreeState,
 }
 
 impl App {
@@ -241,6 +247,8 @@ impl App {
             right_mode: SideMode::Files,
             left_term,
             right_term,
+            left_tree: TreeState::new(std::path::PathBuf::from("/")),
+            right_tree: TreeState::new(std::path::PathBuf::from("/")),
         };
         app.reload_pane(Side::Left)?;
         app.reload_pane(Side::Right)?;
@@ -254,7 +262,7 @@ impl App {
         };
         *mode = match mode {
             SideMode::Files => SideMode::Terminal,
-            SideMode::Terminal => SideMode::Files,
+            SideMode::Terminal | SideMode::Tree => SideMode::Files,
         };
     }
 
@@ -262,6 +270,284 @@ impl App {
         match self.active_side {
             Side::Left => matches!(self.left_mode, SideMode::Terminal),
             Side::Right => matches!(self.right_mode, SideMode::Terminal),
+        }
+    }
+
+    pub fn active_is_tree(&self) -> bool {
+        match self.active_side {
+            Side::Left => matches!(self.left_mode, SideMode::Tree),
+            Side::Right => matches!(self.right_mode, SideMode::Tree),
+        }
+    }
+
+    pub fn enter_tree_mode(&mut self) {
+        let side = self.active_side;
+        let current_dir = match side {
+            Side::Left => self.left_pane.current_dir.clone(),
+            Side::Right => self.right_pane.current_dir.clone(),
+        };
+
+        // Reset tree and pre-expand path to current dir
+        {
+            let tree = match side {
+                Side::Left => &mut self.left_tree,
+                Side::Right => &mut self.right_tree,
+            };
+            tree.root = std::path::PathBuf::from("/");
+            tree.expanded.clear();
+            tree.scroll = 0;
+            tree.expand_to(&current_dir);
+        }
+
+        // Build nodes (all borrows from different fields — OK for borrow checker)
+        let (nodes, cursor) = match side {
+            Side::Left => {
+                let nodes = build_tree_nodes(
+                    &self.left_tree.root,
+                    &self.left_tree.expanded,
+                    self.left_source.as_ref(),
+                );
+                let cursor = nodes.iter().position(|n| n.path == current_dir).unwrap_or(0);
+                (nodes, cursor)
+            }
+            Side::Right => {
+                let nodes = build_tree_nodes(
+                    &self.right_tree.root,
+                    &self.right_tree.expanded,
+                    self.right_source.as_ref(),
+                );
+                let cursor = nodes.iter().position(|n| n.path == current_dir).unwrap_or(0);
+                (nodes, cursor)
+            }
+        };
+
+        match side {
+            Side::Left => {
+                self.left_tree.nodes = nodes;
+                self.left_tree.cursor = cursor;
+                self.left_mode = SideMode::Tree;
+            }
+            Side::Right => {
+                self.right_tree.nodes = nodes;
+                self.right_tree.cursor = cursor;
+                self.right_mode = SideMode::Tree;
+            }
+        }
+    }
+
+    pub fn exit_tree_mode(&mut self) {
+        let side = self.active_side;
+        let selected_path = {
+            let tree = match side {
+                Side::Left => &self.left_tree,
+                Side::Right => &self.right_tree,
+            };
+            tree.nodes.get(tree.cursor).map(|n| n.path.clone())
+        };
+        if let Some(path) = selected_path {
+            match side {
+                Side::Left => {
+                    self.left_pane.current_dir = path;
+                    self.left_pane.cursor = 0;
+                    self.left_pane.scroll_offset = 0;
+                }
+                Side::Right => {
+                    self.right_pane.current_dir = path;
+                    self.right_pane.cursor = 0;
+                    self.right_pane.scroll_offset = 0;
+                }
+            }
+        }
+        match side {
+            Side::Left => self.left_mode = SideMode::Files,
+            Side::Right => self.right_mode = SideMode::Files,
+        }
+        let _ = self.reload_pane(side);
+    }
+
+    pub fn handle_tree_key(&mut self, code: KeyCode) {
+        let side = self.active_side;
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                let new_path = {
+                    let tree = match side {
+                        Side::Left => &mut self.left_tree,
+                        Side::Right => &mut self.right_tree,
+                    };
+                    if tree.cursor > 0 {
+                        tree.cursor -= 1;
+                    }
+                    tree.nodes.get(tree.cursor).map(|n| n.path.clone())
+                };
+                if let Some(path) = new_path {
+                    match side {
+                        Side::Left => self.left_pane.current_dir = path,
+                        Side::Right => self.right_pane.current_dir = path,
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let new_path = {
+                    let tree = match side {
+                        Side::Left => &mut self.left_tree,
+                        Side::Right => &mut self.right_tree,
+                    };
+                    let max = tree.nodes.len().saturating_sub(1);
+                    if tree.cursor < max {
+                        tree.cursor += 1;
+                    }
+                    tree.nodes.get(tree.cursor).map(|n| n.path.clone())
+                };
+                if let Some(path) = new_path {
+                    match side {
+                        Side::Left => self.left_pane.current_dir = path,
+                        Side::Right => self.right_pane.current_dir = path,
+                    }
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Char('l') => {
+                self.tree_toggle_expand(side);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                // Collapse if expanded, else jump to parent
+                self.tree_collapse_or_parent(side);
+            }
+            _ => {}
+        }
+    }
+
+    fn tree_toggle_expand(&mut self, side: Side) {
+        let (cursor_path, is_expanded) = {
+            let tree = match side {
+                Side::Left => &self.left_tree,
+                Side::Right => &self.right_tree,
+            };
+            match tree.nodes.get(tree.cursor) {
+                Some(n) => (n.path.clone(), n.is_expanded),
+                None => return,
+            }
+        };
+
+        {
+            let tree = match side {
+                Side::Left => &mut self.left_tree,
+                Side::Right => &mut self.right_tree,
+            };
+            if is_expanded {
+                tree.expanded.remove(&cursor_path);
+            } else {
+                tree.expanded.insert(cursor_path.clone());
+            }
+        }
+
+        let (nodes, cursor) = match side {
+            Side::Left => {
+                let nodes = build_tree_nodes(
+                    &self.left_tree.root,
+                    &self.left_tree.expanded,
+                    self.left_source.as_ref(),
+                );
+                let cursor = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                (nodes, cursor)
+            }
+            Side::Right => {
+                let nodes = build_tree_nodes(
+                    &self.right_tree.root,
+                    &self.right_tree.expanded,
+                    self.right_source.as_ref(),
+                );
+                let cursor = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                (nodes, cursor)
+            }
+        };
+
+        match side {
+            Side::Left => {
+                self.left_tree.nodes = nodes;
+                self.left_tree.cursor = cursor;
+            }
+            Side::Right => {
+                self.right_tree.nodes = nodes;
+                self.right_tree.cursor = cursor;
+            }
+        }
+    }
+
+    fn tree_collapse_or_parent(&mut self, side: Side) {
+        let (cursor_path, is_expanded) = {
+            let tree = match side {
+                Side::Left => &self.left_tree,
+                Side::Right => &self.right_tree,
+            };
+            match tree.nodes.get(tree.cursor) {
+                Some(n) => (n.path.clone(), n.is_expanded),
+                None => return,
+            }
+        };
+
+        if is_expanded {
+            // Collapse current node
+            {
+                let tree = match side {
+                    Side::Left => &mut self.left_tree,
+                    Side::Right => &mut self.right_tree,
+                };
+                tree.expanded.remove(&cursor_path);
+            }
+        } else {
+            // Jump cursor to parent
+            let parent = match cursor_path.parent() {
+                Some(p) => p.to_path_buf(),
+                None => return,
+            };
+            let parent_idx = {
+                let tree = match side {
+                    Side::Left => &self.left_tree,
+                    Side::Right => &self.right_tree,
+                };
+                tree.nodes.iter().position(|n| n.path == parent)
+            };
+            if let Some(idx) = parent_idx {
+                let tree = match side {
+                    Side::Left => &mut self.left_tree,
+                    Side::Right => &mut self.right_tree,
+                };
+                tree.cursor = idx;
+            }
+            return; // no rebuild needed — just moved cursor
+        }
+
+        // Rebuild after collapse
+        let (nodes, new_cursor) = match side {
+            Side::Left => {
+                let nodes = build_tree_nodes(
+                    &self.left_tree.root,
+                    &self.left_tree.expanded,
+                    self.left_source.as_ref(),
+                );
+                let c = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                (nodes, c)
+            }
+            Side::Right => {
+                let nodes = build_tree_nodes(
+                    &self.right_tree.root,
+                    &self.right_tree.expanded,
+                    self.right_source.as_ref(),
+                );
+                let c = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                (nodes, c)
+            }
+        };
+
+        match side {
+            Side::Left => {
+                self.left_tree.nodes = nodes;
+                self.left_tree.cursor = new_cursor;
+            }
+            Side::Right => {
+                self.right_tree.nodes = nodes;
+                self.right_tree.cursor = new_cursor;
+            }
         }
     }
 
@@ -1083,7 +1369,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .split(rows[1]);
 
     let viewport_height = pane_cols[0].height.saturating_sub(4) as usize;
+    let tree_viewport = pane_cols[0].height.saturating_sub(2) as usize;
     app.adjust_scroll(viewport_height);
+    // Adjust tree scroll for whichever pane(s) are in tree mode
+    if matches!(app.left_mode, SideMode::Tree) {
+        app.left_tree.adjust_scroll(tree_viewport);
+    }
+    if matches!(app.right_mode, SideMode::Tree) {
+        app.right_tree.adjust_scroll(tree_viewport);
+    }
 
     let left_active = app.active_side == Side::Left;
     let left_pane_snapshot = app.left_pane.clone();
@@ -1105,6 +1399,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         SideMode::Terminal => {
             render_terminal_panel(frame, pane_cols[0], &app.left_term, left_active, t);
         }
+        SideMode::Tree => {
+            render_tree_pane(frame, pane_cols[0], &app.left_tree, left_active, t);
+        }
     }
     match right_mode {
         SideMode::Files => render_pane(
@@ -1117,6 +1414,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ),
         SideMode::Terminal => {
             render_terminal_panel(frame, pane_cols[1], &app.right_term, !left_active, t);
+        }
+        SideMode::Tree => {
+            render_tree_pane(frame, pane_cols[1], &app.right_tree, !left_active, t);
         }
     }
 
@@ -1167,6 +1467,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ("/", "Filter"),
         ("s", "Sort"),
         ("@", "SSH"),
+        ("\\", "Tree"),
         ("Esc", "Term"),
         ("t", "Theme"),
         ("q", "Quit"),
@@ -1412,6 +1713,62 @@ fn render_viewer_modal(
         ),
     ]);
     frame.render_widget(Paragraph::new(hint), chunks[1]);
+}
+
+// ── Tree pane rendering ───────────────────────────────────────────────────────
+
+fn render_tree_pane(frame: &mut Frame, area: Rect, tree: &TreeState, active: bool, t: Theme) {
+    let border_color = ec(if active { t.border_active } else { t.border_inactive });
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Directory Tree ")
+        .style(Style::default().bg(ec(t.bg_pane)))
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.height < 2 || tree.nodes.is_empty() {
+        return;
+    }
+
+    let viewport = inner.height as usize;
+    let visible_start = tree.scroll;
+    let visible_end = (tree.scroll + viewport).min(tree.nodes.len());
+
+    let items: Vec<ListItem> = tree.nodes[visible_start..visible_end]
+        .iter()
+        .enumerate()
+        .map(|(vi, node)| {
+            let actual_i = vi + visible_start;
+            let is_cursor = actual_i == tree.cursor;
+
+            let prefix = node.draw_prefix();
+            let icon = if node.depth == 0 {
+                "/ "
+            } else if node.is_expanded {
+                "▾ "
+            } else {
+                "▸ "
+            };
+            let text = format!("{prefix}{icon}{}", node.name);
+
+            let style = if is_cursor {
+                Style::default()
+                    .fg(ec(t.cursor_fg))
+                    .bg(ec(t.cursor_bg))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(ec(t.file_dir))
+            };
+            ListItem::new(Span::styled(text, style))
+        })
+        .collect();
+
+    let mut list_state = ListState::default();
+    if tree.cursor >= visible_start && tree.cursor < visible_end {
+        list_state.select(Some(tree.cursor - visible_start));
+    }
+    frame.render_stateful_widget(List::new(items), inner, &mut list_state);
 }
 
 // ── Pane rendering ────────────────────────────────────────────────────────────
