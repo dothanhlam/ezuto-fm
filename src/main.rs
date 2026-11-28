@@ -38,8 +38,7 @@ fn main() -> Result<()> {
 
     load_config_theme();
 
-    let source = Box::new(LocalFs);
-    let mut app = App::new(left_dir, right_dir, source)?;
+    let mut app = App::new(left_dir, right_dir, Box::new(LocalFs), Box::new(LocalFs))?;
     app.register_viewer(Box::new(TextViewer));
 
     install_panic_hook();
@@ -109,6 +108,7 @@ enum Action {
     OpenCopy,
     OpenMove,
     ToggleTerminal,
+    ConnectSsh,
 }
 
 fn action_for(key: KeyEvent) -> Option<Action> {
@@ -138,6 +138,7 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('d'), KM::NONE) => Some(Action::OpenDelete),
         (Char('c'), KM::NONE) => Some(Action::OpenCopy),
         (Char('m'), KM::NONE) => Some(Action::OpenMove),
+        (Char('o'), KM::CONTROL) => Some(Action::ConnectSsh),
         (Esc, _) => Some(Action::ToggleTerminal),
         _ => None,
     }
@@ -277,6 +278,9 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
         Action::ToggleTerminal => {
             let side = app.active_side;
             app.toggle_side_mode(side);
+        }
+        Action::ConnectSsh => {
+            app.open_connect_ssh_dialog();
         }
     }
     Ok(ControlFlow::Continue(()))

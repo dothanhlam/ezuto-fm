@@ -166,6 +166,10 @@ pub trait FileSource: Send + Sync {
     fn rename(&self, from: &Path, to: &Path) -> Result<()>;
     fn create_dir(&self, path: &Path) -> Result<()>;
     fn copy_file(&self, from: &Path, to: &Path) -> Result<()>;
+    /// Human-readable label for display (e.g. `"user@host"` for SFTP). `None` = local.
+    fn source_label(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

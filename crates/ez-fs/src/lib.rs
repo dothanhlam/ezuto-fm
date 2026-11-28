@@ -1,3 +1,6 @@
+pub mod ssh;
+pub use ssh::SshFs;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::SystemTime;

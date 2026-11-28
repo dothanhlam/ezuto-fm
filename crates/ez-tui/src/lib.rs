@@ -14,6 +14,7 @@ use ez_core::{
     theme::{EzColor, Theme},
     FileEntry, FileSource, FileViewer, PaneState, SortKey,
 };
+use ez_fs::SshFs;
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
@@ -166,6 +167,7 @@ pub enum InputAction {
     Filter,
     PatternSelect,
     PatternDeselect,
+    ConnectSsh,
 }
 
 pub enum ConfirmAction {
@@ -206,7 +208,8 @@ pub struct App {
     pub left_pane: PaneState,
     pub right_pane: PaneState,
     pub active_side: Side,
-    pub file_source: Box<dyn FileSource>,
+    pub left_source: Box<dyn FileSource>,
+    pub right_source: Box<dyn FileSource>,
     pub status_msg: Option<String>,
     pub modal: Modal,
     pub viewers: Vec<Box<dyn FileViewer>>,
@@ -220,7 +223,8 @@ impl App {
     pub fn new(
         left_dir: std::path::PathBuf,
         right_dir: std::path::PathBuf,
-        file_source: Box<dyn FileSource>,
+        left_source: Box<dyn FileSource>,
+        right_source: Box<dyn FileSource>,
     ) -> Result<Self> {
         let left_term = TerminalPanel::new(left_dir.clone());
         let right_term = TerminalPanel::new(right_dir.clone());
@@ -228,7 +232,8 @@ impl App {
             left_pane: PaneState::new(left_dir),
             right_pane: PaneState::new(right_dir),
             active_side: Side::Left,
-            file_source,
+            left_source,
+            right_source,
             status_msg: None,
             modal: Modal::None,
             viewers: Vec::new(),
@@ -370,7 +375,10 @@ impl App {
             Side::Right => self.right_pane.sort,
         };
 
-        let mut all = self.file_source.list_dir(&dir)?;
+        let mut all = match side {
+            Side::Left => self.left_source.list_dir(&dir),
+            Side::Right => self.right_source.list_dir(&dir),
+        }?;
 
         // Hidden files
         if !show_hidden {
@@ -604,6 +612,41 @@ impl App {
         self.active_pane_mut().select_all();
     }
 
+    pub fn open_connect_ssh_dialog(&mut self) {
+        self.modal = Modal::Input {
+            title: "Connect SSH  (user@host or user@host:port)".to_string(),
+            value: String::new(),
+            action: InputAction::ConnectSsh,
+        };
+    }
+
+    pub fn connect_ssh_pane(&mut self, spec: &str) -> Result<()> {
+        let (fs, remote_home) = SshFs::connect(spec)?;
+        let label = fs.source_label().unwrap_or_else(|| spec.to_string());
+        let side = self.active_side;
+        match side {
+            Side::Left => {
+                self.left_source = Box::new(fs);
+                self.left_pane.current_dir = remote_home;
+                self.left_pane.cursor = 0;
+                self.left_pane.scroll_offset = 0;
+                self.left_pane.selected.clear();
+                self.left_pane.filter.clear();
+            }
+            Side::Right => {
+                self.right_source = Box::new(fs);
+                self.right_pane.current_dir = remote_home;
+                self.right_pane.cursor = 0;
+                self.right_pane.scroll_offset = 0;
+                self.right_pane.selected.clear();
+                self.right_pane.filter.clear();
+            }
+        }
+        self.reload_pane(side)?;
+        self.status_msg = Some(format!("Connected: {label}"));
+        Ok(())
+    }
+
     pub fn open_filter_dialog(&mut self) {
         let current = self.active_pane().filter.clone();
         self.modal = Modal::Input {
@@ -660,7 +703,10 @@ impl App {
     pub fn open_viewer(&mut self, entry: &FileEntry) -> Result<()> {
         let idx = self.viewers.iter().position(|v| v.can_view(entry));
         if let Some(i) = idx {
-            let data = self.file_source.read_file(&entry.path)?;
+            let data = match self.active_side {
+                Side::Left => self.left_source.read_file(&entry.path),
+                Side::Right => self.right_source.read_file(&entry.path),
+            }?;
             let content = self.viewers[i].prepare(&data)?;
             self.modal = Modal::Viewer {
                 title: entry.name.clone(),
@@ -798,8 +844,11 @@ impl App {
         match action {
             InputAction::Mkdir => {
                 let dir = self.active_pane().current_dir.join(value);
-                self.file_source.create_dir(&dir)?;
                 let side = self.active_side;
+                match side {
+                    Side::Left => self.left_source.create_dir(&dir),
+                    Side::Right => self.right_source.create_dir(&dir),
+                }?;
                 self.reload_pane(side)?;
             }
             InputAction::Rename { original_path } => {
@@ -807,9 +856,17 @@ impl App {
                     .parent()
                     .ok_or_else(|| anyhow::anyhow!("no parent directory"))?
                     .join(value);
-                self.file_source.rename(&original_path, &new_path)?;
                 let side = self.active_side;
+                match side {
+                    Side::Left => self.left_source.rename(&original_path, &new_path),
+                    Side::Right => self.right_source.rename(&original_path, &new_path),
+                }?;
                 self.reload_pane(side)?;
+            }
+            InputAction::ConnectSsh => {
+                if let Err(e) = self.connect_ssh_pane(value) {
+                    self.status_msg = Some(format!("[Error] {e}"));
+                }
             }
             InputAction::Filter => {
                 let side = self.active_side;
@@ -861,32 +918,76 @@ impl App {
     fn execute_confirm_action(&mut self, action: ConfirmAction) -> Result<()> {
         match action {
             ConfirmAction::Delete { paths } => {
-                for path in &paths {
-                    self.file_source.delete(path)?;
-                }
                 let side = self.active_side;
+                for path in &paths {
+                    match side {
+                        Side::Left => self.left_source.delete(path),
+                        Side::Right => self.right_source.delete(path),
+                    }?;
+                }
                 self.active_pane_mut().selected.clear();
                 self.reload_pane(side)?;
             }
             ConfirmAction::Copy { ops } => {
-                for (from, to) in &ops {
-                    self.file_source.copy_file(from, to)?;
-                }
-                let inactive = match self.active_side {
-                    Side::Left => Side::Right,
-                    Side::Right => Side::Left,
-                };
-                self.reload_pane(inactive)?;
-            }
-            ConfirmAction::Move { ops } => {
-                for (from, to) in &ops {
-                    self.file_source.rename(from, to)?;
-                }
                 let active = self.active_side;
                 let inactive = match active {
                     Side::Left => Side::Right,
                     Side::Right => Side::Left,
                 };
+                let cross = self.left_source.source_label()
+                    != self.right_source.source_label();
+                for (from, to) in &ops {
+                    if cross {
+                        // Cross-source: stream via memory (files only)
+                        let data = match active {
+                            Side::Left => self.left_source.read_file(from),
+                            Side::Right => self.right_source.read_file(from),
+                        }?;
+                        match inactive {
+                            Side::Left => self.left_source.write_file(to, &data),
+                            Side::Right => self.right_source.write_file(to, &data),
+                        }?;
+                    } else {
+                        // Same source: delegate (handles directories too)
+                        match active {
+                            Side::Left => self.left_source.copy_file(from, to),
+                            Side::Right => self.right_source.copy_file(from, to),
+                        }?;
+                    }
+                }
+                self.reload_pane(inactive)?;
+            }
+            ConfirmAction::Move { ops } => {
+                let active = self.active_side;
+                let inactive = match active {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                };
+                let cross = self.left_source.source_label()
+                    != self.right_source.source_label();
+                for (from, to) in &ops {
+                    if cross {
+                        // Cross-source: copy then delete (files only)
+                        let data = match active {
+                            Side::Left => self.left_source.read_file(from),
+                            Side::Right => self.right_source.read_file(from),
+                        }?;
+                        match inactive {
+                            Side::Left => self.left_source.write_file(to, &data),
+                            Side::Right => self.right_source.write_file(to, &data),
+                        }?;
+                        match active {
+                            Side::Left => self.left_source.delete(from),
+                            Side::Right => self.right_source.delete(from),
+                        }?;
+                    } else {
+                        // Same source: atomic rename
+                        match active {
+                            Side::Left => self.left_source.rename(from, to),
+                            Side::Right => self.right_source.rename(from, to),
+                        }?;
+                    }
+                }
                 self.active_pane_mut().selected.clear();
                 self.reload_pane(active)?;
                 self.reload_pane(inactive)?;
@@ -960,17 +1061,31 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let right_pane_snapshot = app.right_pane.clone();
     let left_mode = app.left_mode;
     let right_mode = app.right_mode;
+    let left_ssh_label = app.left_source.source_label();
+    let right_ssh_label = app.right_source.source_label();
 
     match left_mode {
-        SideMode::Files => render_pane(frame, pane_cols[0], &left_pane_snapshot, left_active, t),
+        SideMode::Files => render_pane(
+            frame,
+            pane_cols[0],
+            &left_pane_snapshot,
+            left_active,
+            t,
+            left_ssh_label.as_deref(),
+        ),
         SideMode::Terminal => {
             render_terminal_panel(frame, pane_cols[0], &app.left_term, left_active, t);
         }
     }
     match right_mode {
-        SideMode::Files => {
-            render_pane(frame, pane_cols[1], &right_pane_snapshot, !left_active, t);
-        }
+        SideMode::Files => render_pane(
+            frame,
+            pane_cols[1],
+            &right_pane_snapshot,
+            !left_active,
+            t,
+            right_ssh_label.as_deref(),
+        ),
         SideMode::Terminal => {
             render_terminal_panel(frame, pane_cols[1], &app.right_term, !left_active, t);
         }
@@ -1022,6 +1137,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ("+", "SelPat"),
         ("/", "Filter"),
         ("^S", "Sort"),
+        ("^O", "SSH"),
         ("Esc", "Term"),
         ("t", "Theme"),
         ("q", "Quit"),
@@ -1271,7 +1387,14 @@ fn render_viewer_modal(
 
 // ── Pane rendering ────────────────────────────────────────────────────────────
 
-fn render_pane(frame: &mut Frame, area: Rect, pane: &PaneState, active: bool, t: Theme) {
+fn render_pane(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &PaneState,
+    active: bool,
+    t: Theme,
+    ssh_label: Option<&str>,
+) {
     let border_color = ec(if active {
         t.border_active
     } else {
@@ -1304,11 +1427,16 @@ fn render_pane(frame: &mut Frame, area: Rect, pane: &PaneState, active: bool, t:
         ])
         .split(inner);
 
-    // Path (with filter indicator if active)
-    let path_str = if pane.filter.is_empty() {
-        short_path(&pane.current_dir)
+    // Path (with optional SSH prefix and filter indicator)
+    let base_path = if let Some(label) = ssh_label {
+        format!("{}:{}", label, pane.current_dir.display())
     } else {
-        format!("{}  [~{}]", short_path(&pane.current_dir), pane.filter)
+        short_path(&pane.current_dir)
+    };
+    let path_str = if pane.filter.is_empty() {
+        base_path
+    } else {
+        format!("{}  [~{}]", base_path, pane.filter)
     };
     frame.render_widget(
         Paragraph::new(Span::styled(

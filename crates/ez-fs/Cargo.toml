@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ez-core  = { workspace = true }
-anyhow   = { workspace = true }
-chrono   = { workspace = true }
+ez-core      = { workspace = true }
+anyhow       = { workspace = true }
+chrono       = { workspace = true }
+ssh2         = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ez-core   = { workspace = true }
+ez-fs     = { workspace = true }
 ratatui   = { workspace = true }
 crossterm = { workspace = true }
 anyhow    = { workspace = true }
