@@ -104,7 +104,8 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 | `+`             | Select by pattern                       |
 | `-`             | Deselect by pattern                     |
 | `/`             | Filter entries                          |
-| `Ctrl+S`        | Cycle sort (Name → Size → Date → Ext)   |
+| `s`             | Cycle sort (Name → Size → Date → Ext)   |
+| `@`             | Connect SSH pane (user@host or user@host:port) |
 | `r`             | Rename                                  |
 | `n`             | New directory                           |
 | `d`             | Delete (confirm)                        |
