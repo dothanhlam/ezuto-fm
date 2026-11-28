@@ -21,8 +21,8 @@ use ez_core::{
 use ez_fs::{LocalFs, SshFs};
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
     Frame, Terminal,
@@ -205,6 +205,7 @@ pub enum Modal {
         lines: Vec<String>,
         scroll: usize,
     },
+    Help,
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -1188,6 +1189,11 @@ impl App {
         if matches!(self.modal, Modal::Viewer { .. }) {
             return self.handle_viewer_key(code);
         }
+        // Help modal: any key closes it
+        if matches!(self.modal, Modal::Help) {
+            self.modal = Modal::None;
+            return Ok(true);
+        }
         match code {
             KeyCode::Esc => {
                 self.modal = Modal::None;
@@ -1210,7 +1216,7 @@ impl App {
                             self.status_msg = Some(format!("[Error] {e}"));
                         }
                     }
-                    Modal::None | Modal::Viewer { .. } => {}
+                    Modal::None | Modal::Viewer { .. } | Modal::Help => {}
                 }
             }
             KeyCode::Char('y') | KeyCode::Char('Y')
@@ -1586,6 +1592,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ("\\", "Tree"),
         ("Esc", "Term"),
         ("t", "Theme"),
+        ("?", "Help"),
         ("q", "Quit"),
     ];
     let mut fkey_spans: Vec<Span> = vec![Span::raw(" ")];
@@ -1618,6 +1625,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             scroll,
         } => {
             render_viewer_modal(frame, area, title, lines, *scroll, t);
+        }
+        Modal::Help => {
+            render_help_modal(frame, area, t);
         }
     }
 }
@@ -1834,6 +1844,112 @@ fn render_viewer_modal(
         ),
     ]);
     frame.render_widget(Paragraph::new(hint), chunks[1]);
+}
+
+// ── Help modal ───────────────────────────────────────────────────────────────
+
+fn render_help_modal(frame: &mut Frame, area: Rect, t: Theme) {
+    let popup = centered_rect(72, 28, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" ezuto-fm — Help ")
+        .title_alignment(Alignment::Center)
+        .style(Style::default().bg(ec(t.bg_pane)))
+        .border_style(Style::default().fg(ec(t.border_active)));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    // Split into 2 columns
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner);
+
+    fn key(k: &'static str, t: Theme) -> Span<'static> {
+        Span::styled(format!("{k:<8}"), Style::default().fg(ec(t.fkey_num)).bold())
+    }
+    fn desc(d: &'static str, t: Theme) -> Span<'static> {
+        Span::styled(d, Style::default().fg(ec(t.file_normal)))
+    }
+    fn head(h: &'static str, t: Theme) -> Line<'static> {
+        Line::from(Span::styled(
+            format!(" {h}"),
+            Style::default().fg(ec(t.path_active)).bold(),
+        ))
+    }
+    fn blank() -> Line<'static> {
+        Line::from("")
+    }
+    fn row(k: &'static str, d: &'static str, t: Theme) -> Line<'static> {
+        Line::from(vec![
+            Span::raw("  "),
+            key(k, t),
+            desc(d, t),
+        ])
+    }
+
+    let left: Vec<Line> = vec![
+        head("Navigation", t),
+        row("j / ↓", "Move cursor down", t),
+        row("k / ↑", "Move cursor up", t),
+        row("Home", "Jump to top", t),
+        row("End", "Jump to bottom", t),
+        row("PgUp/Dn", "Page scroll", t),
+        row("Enter", "Open / enter dir", t),
+        row("⌫", "Go up one level", t),
+        row("Tab", "Switch active pane", t),
+        blank(),
+        head("View & Filter", t),
+        row(".", "Toggle hidden files", t),
+        row("/", "Filter entries", t),
+        row("s", "Cycle sort order", t),
+        blank(),
+        head("SSH & Tree", t),
+        row("@", "Connect / disconnect SSH", t),
+        row("\\", "Toggle tree view", t),
+        blank(),
+        head("System", t),
+        row("t", "Cycle theme", t),
+        row("q / Ctrl+C", "Quit", t),
+        row("?", "Show this help", t),
+        blank(),
+        Line::from(Span::styled(
+            "  Press any key to close",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+
+    let right: Vec<Line> = vec![
+        head("File Operations", t),
+        row("c", "Copy → other pane", t),
+        row("m", "Move → other pane", t),
+        row("r", "Rename", t),
+        row("n", "New folder", t),
+        row("d", "Delete", t),
+        blank(),
+        head("Selection", t),
+        row("Space", "Select / deselect", t),
+        row("*", "Select all", t),
+        row("Ctrl+A", "Select all", t),
+        row("+", "Select by pattern", t),
+        row("-", "Deselect by pattern", t),
+        blank(),
+        head("Terminal Pane", t),
+        row("Esc", "Toggle file ↔ terminal", t),
+        row("Tab", "Switch pane", t),
+        row("↑ / ↓", "Scroll terminal output", t),
+        blank(),
+        head("Viewer", t),
+        row("Enter", "Open built-in viewer", t),
+        row("j / k", "Scroll viewer", t),
+        row("PgUp/Dn", "Page in viewer", t),
+        row("q / Esc", "Close viewer", t),
+    ];
+
+    frame.render_widget(Paragraph::new(left), cols[0]);
+    frame.render_widget(Paragraph::new(right), cols[1]);
 }
 
 // ── Progress overlay ─────────────────────────────────────────────────────────

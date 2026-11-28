@@ -114,6 +114,7 @@ enum Action {
     ToggleTerminal,
     ToggleTree,
     ConnectSsh,
+    Help,
 }
 
 fn action_for(key: KeyEvent) -> Option<Action> {
@@ -145,6 +146,7 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('m'), KM::NONE) => Some(Action::OpenMove),
         (Char('@'), KM::NONE) => Some(Action::ConnectSsh),
         (Char('\\'), KM::NONE) => Some(Action::ToggleTree),
+        (Char('?'), KM::NONE) => Some(Action::Help),
         (Esc, _) => Some(Action::ToggleTerminal),
         _ => None,
     }
@@ -300,6 +302,9 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
             } else {
                 app.enter_tree_mode();
             }
+        }
+        Action::Help => {
+            app.modal = Modal::Help;
         }
         Action::ConnectSsh => {
             let is_ssh = match app.active_side {
