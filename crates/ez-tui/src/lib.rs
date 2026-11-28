@@ -6,6 +6,7 @@ pub use tree::{TreeState, build_tree_nodes};
 
 use std::io::{self, Stdout};
 use std::path::Path;
+use std::sync::{mpsc, Arc};
 
 use anyhow::Result;
 use crossterm::{
@@ -208,12 +209,32 @@ pub enum Modal {
 
 // ── App ───────────────────────────────────────────────────────────────────────
 
+// ── Background operation progress ────────────────────────────────────────────
+
+pub enum OpMsg {
+    Progress { file_name: String, done: usize, total: usize },
+    Done { count: usize },
+    Error(String),
+}
+
+pub struct ActiveOp {
+    pub rx: mpsc::Receiver<OpMsg>,
+    pub label: String,
+    pub file_name: String,
+    pub done: usize,
+    pub total: usize,
+    pub reload_sides: Vec<Side>,
+    pub is_move: bool,
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
+
 pub struct App {
     pub left_pane: PaneState,
     pub right_pane: PaneState,
     pub active_side: Side,
-    pub left_source: Box<dyn FileSource>,
-    pub right_source: Box<dyn FileSource>,
+    pub left_source: Arc<dyn FileSource>,
+    pub right_source: Arc<dyn FileSource>,
     pub status_msg: Option<String>,
     pub modal: Modal,
     pub viewers: Vec<Box<dyn FileViewer>>,
@@ -223,14 +244,15 @@ pub struct App {
     pub right_term: TerminalPanel,
     pub left_tree: TreeState,
     pub right_tree: TreeState,
+    pub active_op: Option<ActiveOp>,
 }
 
 impl App {
     pub fn new(
         left_dir: std::path::PathBuf,
         right_dir: std::path::PathBuf,
-        left_source: Box<dyn FileSource>,
-        right_source: Box<dyn FileSource>,
+        left_source: Arc<dyn FileSource>,
+        right_source: Arc<dyn FileSource>,
     ) -> Result<Self> {
         let left_term = TerminalPanel::new(left_dir.clone());
         let right_term = TerminalPanel::new(right_dir.clone());
@@ -249,6 +271,7 @@ impl App {
             right_term,
             left_tree: TreeState::new(std::path::PathBuf::from("/")),
             right_tree: TreeState::new(std::path::PathBuf::from("/")),
+            active_op: None,
         };
         app.reload_pane(Side::Left)?;
         app.reload_pane(Side::Right)?;
@@ -278,6 +301,67 @@ impl App {
             Side::Left => matches!(self.left_mode, SideMode::Tree),
             Side::Right => matches!(self.right_mode, SideMode::Tree),
         }
+    }
+
+    pub fn has_active_op(&self) -> bool {
+        self.active_op.is_some()
+    }
+
+    /// Poll the background operation channel; update progress or complete the op.
+    pub fn poll_active_op(&mut self) -> Result<()> {
+        let mut reload_sides: Vec<Side> = Vec::new();
+        let mut is_move = false;
+        let mut should_clear = false;
+
+        if let Some(op) = &mut self.active_op {
+            loop {
+                match op.rx.try_recv() {
+                    Ok(OpMsg::Progress { file_name, done, total }) => {
+                        op.file_name = file_name;
+                        op.done = done;
+                        op.total = total;
+                    }
+                    Ok(OpMsg::Done { count }) => {
+                        self.status_msg = Some(format!(
+                            "{} {} complete",
+                            op.label,
+                            if count == 1 { "1 file".to_string() } else { format!("{count} files") }
+                        ));
+                        reload_sides = op.reload_sides.clone();
+                        is_move = op.is_move;
+                        should_clear = true;
+                        break;
+                    }
+                    Ok(OpMsg::Error(e)) => {
+                        self.status_msg = Some(format!("[Error] {e}"));
+                        reload_sides = op.reload_sides.clone();
+                        should_clear = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // Thread exited without sending Done — treat as silent success
+                        reload_sides = op.reload_sides.clone();
+                        is_move = op.is_move;
+                        should_clear = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if should_clear {
+            self.active_op = None;
+            if is_move {
+                self.left_pane.selected.clear();
+                self.right_pane.selected.clear();
+            }
+            for side in reload_sides {
+                self.reload_pane(side)?;
+            }
+        }
+
+        Ok(())
     }
 
     pub fn enter_tree_mode(&mut self) {
@@ -817,6 +901,10 @@ impl App {
     }
 
     pub fn open_copy_confirm(&mut self) {
+        if self.active_op.is_some() {
+            self.status_msg = Some("Operation in progress…".to_string());
+            return;
+        }
         let dest_dir = self.inactive_pane().current_dir.clone();
         let ops: Vec<(std::path::PathBuf, std::path::PathBuf)> =
             if !self.active_pane().selected.is_empty() {
@@ -856,6 +944,10 @@ impl App {
     }
 
     pub fn open_move_confirm(&mut self) {
+        if self.active_op.is_some() {
+            self.status_msg = Some("Operation in progress…".to_string());
+            return;
+        }
         let dest_dir = self.inactive_pane().current_dir.clone();
         let ops: Vec<(std::path::PathBuf, std::path::PathBuf)> =
             if !self.active_pane().selected.is_empty() {
@@ -912,7 +1004,7 @@ impl App {
         let side = self.active_side;
         match side {
             Side::Left => {
-                self.left_source = Box::new(fs);
+                self.left_source = Arc::new(fs);
                 self.left_pane.current_dir = remote_home;
                 self.left_pane.cursor = 0;
                 self.left_pane.scroll_offset = 0;
@@ -920,7 +1012,7 @@ impl App {
                 self.left_pane.filter.clear();
             }
             Side::Right => {
-                self.right_source = Box::new(fs);
+                self.right_source = Arc::new(fs);
                 self.right_pane.current_dir = remote_home;
                 self.right_pane.cursor = 0;
                 self.right_pane.scroll_offset = 0;
@@ -939,7 +1031,7 @@ impl App {
         let side = self.active_side;
         match side {
             Side::Left => {
-                self.left_source = Box::new(LocalFs);
+                self.left_source = Arc::new(LocalFs);
                 self.left_pane.current_dir = cwd;
                 self.left_pane.cursor = 0;
                 self.left_pane.scroll_offset = 0;
@@ -947,7 +1039,7 @@ impl App {
                 self.left_pane.filter.clear();
             }
             Side::Right => {
-                self.right_source = Box::new(LocalFs);
+                self.right_source = Arc::new(LocalFs);
                 self.right_pane.current_dir = cwd;
                 self.right_pane.cursor = 0;
                 self.right_pane.scroll_offset = 0;
@@ -1251,26 +1343,40 @@ impl App {
                 };
                 let cross = self.left_source.source_label()
                     != self.right_source.source_label();
-                for (from, to) in &ops {
-                    if cross {
-                        // Cross-source: stream via memory (files only)
-                        let data = match active {
-                            Side::Left => self.left_source.read_file(from),
-                            Side::Right => self.right_source.read_file(from),
-                        }?;
-                        match inactive {
-                            Side::Left => self.left_source.write_file(to, &data),
-                            Side::Right => self.right_source.write_file(to, &data),
-                        }?;
-                    } else {
-                        // Same source: delegate (handles directories too)
-                        match active {
-                            Side::Left => self.left_source.copy_file(from, to),
-                            Side::Right => self.right_source.copy_file(from, to),
-                        }?;
+                let (src, dst) = match active {
+                    Side::Left => (Arc::clone(&self.left_source), Arc::clone(&self.right_source)),
+                    Side::Right => (Arc::clone(&self.right_source), Arc::clone(&self.left_source)),
+                };
+                let n = ops.len();
+                let (tx, rx) = mpsc::channel::<OpMsg>();
+                std::thread::spawn(move || {
+                    for (i, (from, to)) in ops.iter().enumerate() {
+                        let fname = from
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let _ = tx.send(OpMsg::Progress { file_name: fname, done: i, total: n });
+                        let result = if cross {
+                            src.read_file(from).and_then(|d| dst.write_file(to, &d))
+                        } else {
+                            src.copy_file(from, to)
+                        };
+                        if let Err(e) = result {
+                            let _ = tx.send(OpMsg::Error(e.to_string()));
+                            return;
+                        }
                     }
-                }
-                self.reload_pane(inactive)?;
+                    let _ = tx.send(OpMsg::Done { count: n });
+                });
+                self.active_op = Some(ActiveOp {
+                    rx,
+                    label: "Copying".to_string(),
+                    file_name: String::new(),
+                    done: 0,
+                    total: n,
+                    reload_sides: vec![inactive],
+                    is_move: false,
+                });
             }
             ConfirmAction::Move { ops } => {
                 let active = self.active_side;
@@ -1280,32 +1386,42 @@ impl App {
                 };
                 let cross = self.left_source.source_label()
                     != self.right_source.source_label();
-                for (from, to) in &ops {
-                    if cross {
-                        // Cross-source: copy then delete (files only)
-                        let data = match active {
-                            Side::Left => self.left_source.read_file(from),
-                            Side::Right => self.right_source.read_file(from),
-                        }?;
-                        match inactive {
-                            Side::Left => self.left_source.write_file(to, &data),
-                            Side::Right => self.right_source.write_file(to, &data),
-                        }?;
-                        match active {
-                            Side::Left => self.left_source.delete(from),
-                            Side::Right => self.right_source.delete(from),
-                        }?;
-                    } else {
-                        // Same source: atomic rename
-                        match active {
-                            Side::Left => self.left_source.rename(from, to),
-                            Side::Right => self.right_source.rename(from, to),
-                        }?;
+                let (src, dst) = match active {
+                    Side::Left => (Arc::clone(&self.left_source), Arc::clone(&self.right_source)),
+                    Side::Right => (Arc::clone(&self.right_source), Arc::clone(&self.left_source)),
+                };
+                let n = ops.len();
+                let (tx, rx) = mpsc::channel::<OpMsg>();
+                std::thread::spawn(move || {
+                    for (i, (from, to)) in ops.iter().enumerate() {
+                        let fname = from
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let _ = tx.send(OpMsg::Progress { file_name: fname, done: i, total: n });
+                        let result = if cross {
+                            src.read_file(from)
+                                .and_then(|d| dst.write_file(to, &d))
+                                .and_then(|_| src.delete(from))
+                        } else {
+                            src.rename(from, to)
+                        };
+                        if let Err(e) = result {
+                            let _ = tx.send(OpMsg::Error(e.to_string()));
+                            return;
+                        }
                     }
-                }
-                self.active_pane_mut().selected.clear();
-                self.reload_pane(active)?;
-                self.reload_pane(inactive)?;
+                    let _ = tx.send(OpMsg::Done { count: n });
+                });
+                self.active_op = Some(ActiveOp {
+                    rx,
+                    label: "Moving".to_string(),
+                    file_name: String::new(),
+                    done: 0,
+                    total: n,
+                    reload_sides: vec![active, inactive],
+                    is_move: true,
+                });
             }
         }
         Ok(())
@@ -1481,6 +1597,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(fkey_spans)), rows[3]);
+
+    // Progress overlay (shown above modal if both somehow active)
+    if let Some(ref op) = app.active_op {
+        render_progress_overlay(frame, area, op, t);
+    }
 
     // Modal overlay — rendered on top of everything
     match &app.modal {
@@ -1713,6 +1834,74 @@ fn render_viewer_modal(
         ),
     ]);
     frame.render_widget(Paragraph::new(hint), chunks[1]);
+}
+
+// ── Progress overlay ─────────────────────────────────────────────────────────
+
+fn render_progress_overlay(frame: &mut Frame, area: Rect, op: &ActiveOp, t: Theme) {
+    let popup = centered_rect(58, 7, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {} ", op.label))
+        .style(Style::default().bg(ec(t.bg_pane)))
+        .border_style(Style::default().fg(ec(t.border_active)));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 3 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // file name
+            Constraint::Length(1), // bar
+            Constraint::Min(0),
+            Constraint::Length(1), // count / hint
+        ])
+        .split(inner);
+
+    // File name line
+    let fname_text = if op.file_name.is_empty() {
+        format!(" Preparing…")
+    } else {
+        format!(" {}", op.file_name)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(fname_text, Style::default().fg(ec(t.file_normal)))),
+        chunks[0],
+    );
+
+    // Progress bar
+    let bar_width = inner.width.saturating_sub(4) as usize;
+    let filled = if op.total > 0 {
+        op.done * bar_width / op.total
+    } else {
+        0
+    };
+    let bar_str = format!(
+        " [{}{}]",
+        "█".repeat(filled),
+        "░".repeat(bar_width.saturating_sub(filled))
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(bar_str, Style::default().fg(ec(t.path_active)))),
+        chunks[1],
+    );
+
+    // Count
+    let count_text = if op.total > 1 {
+        format!(" {} of {} files", op.done + 1, op.total)
+    } else {
+        format!(" Working…")
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(count_text, Style::default().fg(Color::DarkGray))),
+        chunks[3],
+    );
 }
 
 // ── Tree pane rendering ───────────────────────────────────────────────────────

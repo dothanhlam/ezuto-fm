@@ -10,6 +10,7 @@ use crossterm::{
 };
 use ez_core::theme::{cycle_theme, theme_name};
 use ez_fs::LocalFs;
+use std::sync::Arc;
 use ez_plugins::TextViewer;
 use ez_tui::{draw, load_config_theme, save_config_theme, setup_terminal, App, Modal};
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
 
     load_config_theme();
 
-    let mut app = App::new(left_dir, right_dir, Box::new(LocalFs), Box::new(LocalFs))?;
+    let mut app = App::new(left_dir, right_dir, Arc::new(LocalFs), Arc::new(LocalFs))?;
     app.register_viewer(Box::new(TextViewer));
 
     install_panic_hook();
@@ -65,6 +66,9 @@ fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
 ) -> Result<()> {
     loop {
+        // Poll background operations (non-blocking)
+        app.poll_active_op()?;
+
         terminal.draw(|frame| draw(frame, app))?;
 
         if !event::poll(std::time::Duration::from_millis(100))? {
