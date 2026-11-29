@@ -7,10 +7,9 @@
    \ \____/ /\_______\\ \_____\ \ \_\ \ \_____\
     \/___/  \/_______/ \/_____/  \/_/  \/_____/
                                                
-                                               
  Dual-pane TUI file manager · Built with Rust
-v0.1.0  ·  MIT License  ·  Norton Commander style
-```                                               
+v0.2.0  ·  MIT License  ·  Norton Commander style
+```
 
 > **⚠️ Alpha software.** Features may change. Always keep backups before running file operations.
 
@@ -29,6 +28,26 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 
 ---
 
+## Screenshots
+
+| Main view | File selection |
+| --------- | -------------- |
+| ![Main](images/screen-main.png) | ![Select](images/screen-select.png) |
+
+| File info (`i`) | Bookmarks (`B`) |
+| --------------- | --------------- |
+| ![File info](images/screen-fileinfo.png) | ![Bookmarks](images/screen-bookmarks.png) |
+
+| Search (`Ctrl+F`) | Tree view (`\`) |
+| ----------------- | --------------- |
+| ![Search](images/screen-search.png) | ![Tree](images/screen-tree.png) |
+
+| Help (`?`) | Nord theme |
+| ---------- | ---------- |
+| ![Help](images/screen-help.png) | ![Nord](images/screen-nord.png) |
+
+---
+
 ## Features
 
 **Navigation**
@@ -36,7 +55,9 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 - Dual-pane layout — `Tab` to switch
 - `j`/`k` or arrow keys to move, `Enter` to open, `Backspace` to go up
 - `Home`/`End` jump to top/bottom, `PgUp`/`PgDn` page scroll
+- `g` go to any directory (supports `~` expansion)
 - Toggle hidden files with `.`
+- `\` toggle directory tree view
 
 **Selection**
 
@@ -46,17 +67,38 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 
 **File operations**
 
-- `r` Rename · `n` New directory · `d` Delete (confirm)
+- `r` Rename · `n` New directory · `d` Delete (confirm) · `D` Trash
 - `c` Copy to other pane · `m` Move to other pane (confirm)
+- `x` Extract archive (`.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`)
+- `z` Create archive from selection
+- `p` Change permissions (chmod, octal)
 - Multi-file: operations apply to entire selection when files are selected
-- Recursive directory copy/move
+- Recursive directory copy/move with progress bar
 
 **Search & filter**
 
+- `Ctrl+F` recursive file search (up to 8 levels, 500 results)
 - `/` filter entries by name (substring, case-insensitive)
 - `+` / `-` select or deselect by glob pattern (`*.rs`, `doc_*`, etc.)
-- `Ctrl+S` cycle sort order: Name → Size → Date → Ext
+- `s` cycle sort order: Name → Size → Date → Ext
 - Active filter shown in path bar as `[~pattern]`
+
+**Bookmarks**
+
+- `b` bookmark current directory
+- `B` open bookmark list — `Enter` to jump, `d` to remove
+- Persists to `~/.config/ez/bookmarks.txt`
+
+**Clipboard & info**
+
+- `y` copy focused file's full path to clipboard
+- `i` file info panel (size, permissions, modified time, type)
+
+**Remote / SSH**
+
+- `@` connect a pane to any SSH server (`user@host` or `user@host:port`)
+- Full file browsing and operations over SFTP
+- Press `@` again on a connected pane to disconnect
 
 **Terminal pane**
 
@@ -76,45 +118,45 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 
 ---
 
-## Screenshots
-
-
-| Synthwave   | Nord      |
-| ----------- | --------- |
-| *(default)* | *(t × 2)* |
-
-
----
-
 ## Keybindings
 
-
-| Key             | Action                                  |
-| --------------- | --------------------------------------- |
-| `j` / `↓`       | Move cursor down                        |
-| `k` / `↑`       | Move cursor up                          |
-| `Home` / `End`  | Jump to top / bottom                    |
-| `PgUp` / `PgDn` | Page up / down                          |
-| `Enter`         | Enter directory / open viewer / OS open |
-| `Backspace`     | Go up one directory                     |
-| `Tab`           | Switch active pane                      |
-| `Space`         | Select / deselect file                  |
-| `.`             | Toggle hidden files                     |
-| `*` / `Ctrl+A`  | Select all                              |
-| `+`             | Select by pattern                       |
-| `-`             | Deselect by pattern                     |
-| `/`             | Filter entries                          |
-| `s`             | Cycle sort (Name → Size → Date → Ext)   |
-| `@`             | Connect SSH pane (user@host or user@host:port) |
-| `r`             | Rename                                  |
-| `n`             | New directory                           |
-| `d`             | Delete (confirm)                        |
-| `c`             | Copy to other pane (confirm)            |
-| `m`             | Move to other pane (confirm)            |
-| `Esc`           | Toggle file pane ↔ terminal             |
-| `t`             | Cycle theme                             |
-| `q` / `Ctrl+C`  | Quit                                    |
-
+| Key             | Action                                        |
+| --------------- | --------------------------------------------- |
+| `j` / `↓`       | Move cursor down                              |
+| `k` / `↑`       | Move cursor up                                |
+| `Home` / `End`  | Jump to top / bottom                          |
+| `PgUp` / `PgDn` | Page up / down                                |
+| `Enter`         | Enter directory / open viewer / OS open       |
+| `Backspace`     | Go up one directory                           |
+| `Tab`           | Switch active pane                            |
+| `Space`         | Select / deselect file                        |
+| `.`             | Toggle hidden files                           |
+| `*` / `Ctrl+A`  | Select all                                    |
+| `+`             | Select by pattern                             |
+| `-`             | Deselect by pattern                           |
+| `/`             | Filter entries                                |
+| `s`             | Cycle sort (Name → Size → Date → Ext)         |
+| `g`             | Go to directory                               |
+| `y`             | Copy path to clipboard                        |
+| `i`             | File info / properties                        |
+| `b`             | Add bookmark                                  |
+| `B`             | Show bookmarks                                |
+| `Ctrl+F`        | Search files recursively                      |
+| `r`             | Rename                                        |
+| `n`             | New directory                                 |
+| `d`             | Delete (confirm)                              |
+| `D`             | Move to Trash                                 |
+| `c`             | Copy to other pane (confirm)                  |
+| `m`             | Move to other pane (confirm)                  |
+| `x`             | Extract archive                               |
+| `z`             | Create archive from selection                 |
+| `p`             | Change permissions (chmod)                    |
+| `\`             | Toggle tree view                              |
+| `@`             | Connect / disconnect SSH pane                 |
+| `Esc`           | Toggle file pane ↔ terminal                   |
+| `t`             | Cycle theme                                   |
+| `?`             | Help screen                                   |
+| `q` / `Ctrl+C`  | Quit                                          |
 
 **Terminal pane keys:** `Enter` run command · `↑`/`↓` scroll output · `Esc` exit terminal · `Tab` switch pane
 
@@ -130,9 +172,6 @@ cargo run --release -- [left-dir] [right-dir]
 
 # Install to PATH
 cargo install --path .
-
-# CI: fmt + clippy + tests
-make ci
 ```
 
 Requires **Rust 1.78+**.
@@ -179,6 +218,12 @@ Viewers are queried in registration order — first match wins.
 active = "synthwave"   # synthwave | dracula | nord | gruvbox | light | norton
 ```
 
+```
+# ~/.config/ez/bookmarks.txt
+/Users/you/Projects
+/Users/you/Downloads
+```
+
 ---
 
 ## Project structure
@@ -187,9 +232,9 @@ active = "synthwave"   # synthwave | dracula | nord | gruvbox | light | norton
 ezuto-fm/
 ├── src/main.rs          # entry point, event loop, Action enum, key dispatch
 ├── crates/
-│   ├── ez-core/         # data models, FileSource trait, FileViewer trait, themes
-│   ├── ez-fs/           # LocalFs: filesystem implementation
-│   ├── ez-tui/          # ratatui UI, App state, modal dialogs, terminal panel
+│   ├── ez-core/         # FileSource/FileViewer traits, FileEntry, themes
+│   ├── ez-fs/           # LocalFs + SshFs (SFTP via ssh2)
+│   ├── ez-tui/          # App, Modal, draw(), tree view, terminal panel
 │   └── ez-plugins/      # TextViewer and future viewer plugins
 └── xtask/               # CI runner (fmt + clippy + test)
 ```
