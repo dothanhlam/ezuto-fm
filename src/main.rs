@@ -115,6 +115,16 @@ enum Action {
     ToggleTree,
     ConnectSsh,
     Help,
+    GotoDir,
+    CopyPath,
+    FileInfo,
+    TrashDelete,
+    AddBookmark,
+    ShowBookmarks,
+    Search,
+    ExtractArchive,
+    CreateArchive,
+    Chmod,
 }
 
 fn action_for(key: KeyEvent) -> Option<Action> {
@@ -147,6 +157,16 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('@'), KM::NONE) => Some(Action::ConnectSsh),
         (Char('\\'), KM::NONE) => Some(Action::ToggleTree),
         (Char('?'), KM::NONE) => Some(Action::Help),
+        (Char('g'), KM::NONE) => Some(Action::GotoDir),
+        (Char('y'), KM::NONE) => Some(Action::CopyPath),
+        (Char('i'), KM::NONE) => Some(Action::FileInfo),
+        (Char('D'), KM::SHIFT) | (Char('D'), KM::NONE) => Some(Action::TrashDelete),
+        (Char('b'), KM::NONE) => Some(Action::AddBookmark),
+        (Char('B'), KM::SHIFT) | (Char('B'), KM::NONE) => Some(Action::ShowBookmarks),
+        (Char('f'), KM::CONTROL) => Some(Action::Search),
+        (Char('x'), KM::NONE) => Some(Action::ExtractArchive),
+        (Char('z'), KM::NONE) => Some(Action::CreateArchive),
+        (Char('p'), KM::NONE) => Some(Action::Chmod),
         (Esc, _) => Some(Action::ToggleTerminal),
         _ => None,
     }
@@ -306,6 +326,45 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
         Action::Help => {
             app.modal = Modal::Help;
         }
+        Action::GotoDir => {
+            app.open_goto_dialog();
+        }
+        Action::CopyPath => {
+            if let Some(path) = app.active_path_string() {
+                match copy_to_clipboard(&path) {
+                    Ok(()) => app.status_msg = Some(format!("Copied: {path}")),
+                    Err(e) => app.status_msg = Some(format!("[Error] clipboard: {e}")),
+                }
+            }
+        }
+        Action::FileInfo => {
+            if let Err(e) = app.open_file_info() {
+                app.status_msg = Some(format!("[Error] {e}"));
+            }
+        }
+        Action::TrashDelete => {
+            if let Err(e) = app.trash_selected() {
+                app.status_msg = Some(format!("[Error] {e}"));
+            }
+        }
+        Action::AddBookmark => {
+            app.add_bookmark();
+        }
+        Action::ShowBookmarks => {
+            app.open_bookmarks_modal();
+        }
+        Action::Search => {
+            app.open_search_dialog();
+        }
+        Action::ExtractArchive => {
+            app.extract_archive();
+        }
+        Action::CreateArchive => {
+            app.open_create_archive_dialog();
+        }
+        Action::Chmod => {
+            app.open_chmod_dialog();
+        }
         Action::ConnectSsh => {
             let is_ssh = match app.active_side {
                 ez_tui::Side::Left => app.left_source.source_label().is_some(),
@@ -322,6 +381,51 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
 }
 
 // ── OS open ───────────────────────────────────────────────────────────────────
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .context("pbcopy not found")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        child.wait()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        // Try xclip first, then xsel
+        for cmd in &["xclip", "xsel"] {
+            let args: &[&str] = if *cmd == "xclip" {
+                &["-selection", "clipboard"]
+            } else {
+                &["--clipboard", "--input"]
+            };
+            if let Ok(mut child) = std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+                return Ok(());
+            }
+        }
+        return Err(anyhow::anyhow!("xclip or xsel not found"));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = text;
+        Err(anyhow::anyhow!("clipboard not supported on this platform"))
+    }
+}
 
 fn open_external(path: &std::path::Path) -> Result<()> {
     let fname = path

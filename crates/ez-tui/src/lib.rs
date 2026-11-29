@@ -8,6 +8,8 @@ use std::io::{self, Stdout};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 
+use walkdir;
+
 use anyhow::Result;
 use crossterm::{
     event::{KeyCode, KeyModifiers},
@@ -173,6 +175,10 @@ pub enum InputAction {
     PatternSelect,
     PatternDeselect,
     ConnectSsh,
+    GotoDir,
+    ArchiveName { sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf },
+    Chmod { targets: Vec<std::path::PathBuf> },
+    SearchQuery,
 }
 
 pub enum ConfirmAction {
@@ -206,6 +212,13 @@ pub enum Modal {
         scroll: usize,
     },
     Help,
+    // Selectable list (bookmarks, search results)
+    SelectList {
+        title: String,
+        items: Vec<(String, std::path::PathBuf)>, // (label, path)
+        cursor: usize,
+        scroll: usize,
+    },
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -246,6 +259,7 @@ pub struct App {
     pub left_tree: TreeState,
     pub right_tree: TreeState,
     pub active_op: Option<ActiveOp>,
+    pub bookmarks: Vec<std::path::PathBuf>,
 }
 
 impl App {
@@ -273,6 +287,7 @@ impl App {
             left_tree: TreeState::new(std::path::PathBuf::from("/")),
             right_tree: TreeState::new(std::path::PathBuf::from("/")),
             active_op: None,
+            bookmarks: load_bookmarks(),
         };
         app.reload_pane(Side::Left)?;
         app.reload_pane(Side::Right)?;
@@ -901,6 +916,21 @@ impl App {
         };
     }
 
+    fn selected_or_cursor_paths(&self) -> Vec<std::path::PathBuf> {
+        if !self.active_pane().selected.is_empty() {
+            self.active_pane()
+                .selected_entries()
+                .into_iter()
+                .filter(|e| e.name != "..")
+                .map(|e| e.path.clone())
+                .collect()
+        } else if let Some(e) = self.active_pane().current_entry() {
+            if e.name != ".." { vec![e.path.clone()] } else { vec![] }
+        } else {
+            vec![]
+        }
+    }
+
     pub fn open_copy_confirm(&mut self) {
         if self.active_op.is_some() {
             self.status_msg = Some("Operation in progress…".to_string());
@@ -997,6 +1027,362 @@ impl App {
             value: String::new(),
             action: InputAction::ConnectSsh,
         };
+    }
+
+    // ── Go to directory ───────────────────────────────────────────────────────
+
+    pub fn open_goto_dialog(&mut self) {
+        let cur = self.active_pane().current_dir.to_string_lossy().into_owned();
+        self.modal = Modal::Input {
+            title: "Go to directory".to_string(),
+            value: cur,
+            action: InputAction::GotoDir,
+        };
+    }
+
+    // ── Copy path to clipboard ────────────────────────────────────────────────
+
+    /// Returns the path string so the caller can write it to the clipboard.
+    pub fn active_path_string(&self) -> Option<String> {
+        self.active_pane()
+            .current_entry()
+            .map(|e| e.path.to_string_lossy().into_owned())
+    }
+
+    // ── File info ─────────────────────────────────────────────────────────────
+
+    pub fn open_file_info(&mut self) -> Result<()> {
+        let entry = match self.active_pane().current_entry().cloned() {
+            Some(e) => e,
+            None => return Ok(()),
+        };
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(format!("  Name        {}", entry.name));
+        lines.push(format!("  Path        {}", entry.path.display()));
+        lines.push(format!(
+            "  Size        {}",
+            if entry.is_dir {
+                "(directory)".to_string()
+            } else {
+                format!("{} ({} bytes)", human_size(entry.size), entry.size)
+            }
+        ));
+        if let Some(m) = entry.modified {
+            lines.push(format!("  Modified    {}", m.format("%Y-%m-%d  %H:%M:%S")));
+        }
+        lines.push(format!("  Type        {}", entry_type_str(&entry)));
+        lines.push(format!(
+            "  Permissions {}  ({})",
+            format_permissions(entry.permissions),
+            format!("{:o}", entry.permissions & 0o777)
+        ));
+        self.modal = Modal::Viewer {
+            title: format!(" Info: {} ", entry.name),
+            lines,
+            scroll: 0,
+        };
+        Ok(())
+    }
+
+    // ── Trash ─────────────────────────────────────────────────────────────────
+
+    pub fn trash_selected(&mut self) -> Result<()> {
+        if self.active_op.is_some() {
+            self.status_msg = Some("Operation in progress…".to_string());
+            return Ok(());
+        }
+        let paths = self.selected_or_cursor_paths();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // Only supported for local files
+        let is_ssh = match self.active_side {
+            Side::Left => self.left_source.source_label().is_some(),
+            Side::Right => self.right_source.source_label().is_some(),
+        };
+        if is_ssh {
+            self.status_msg = Some("Trash not supported for SSH panes — use d to delete".to_string());
+            return Ok(());
+        }
+        for path in &paths {
+            trash::delete(path)
+                .map_err(|e| anyhow::anyhow!("trash {}: {e}", path.display()))?;
+        }
+        let n = paths.len();
+        self.status_msg = Some(format!("Moved {n} item(s) to Trash"));
+        self.active_pane_mut().selected.clear();
+        let side = self.active_side;
+        self.reload_pane(side)?;
+        Ok(())
+    }
+
+    // ── Bookmarks ─────────────────────────────────────────────────────────────
+
+    pub fn add_bookmark(&mut self) {
+        let dir = self.active_pane().current_dir.clone();
+        if !self.bookmarks.contains(&dir) {
+            self.bookmarks.push(dir.clone());
+            if let Err(e) = save_bookmarks(&self.bookmarks) {
+                self.status_msg = Some(format!("[Error] saving bookmark: {e}"));
+                return;
+            }
+        }
+        let label = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        self.status_msg = Some(format!("Bookmarked: {label}"));
+    }
+
+    pub fn open_bookmarks_modal(&mut self) {
+        if self.bookmarks.is_empty() {
+            self.status_msg = Some("No bookmarks yet — press b to add current directory".to_string());
+            return;
+        }
+        let items: Vec<(String, std::path::PathBuf)> = self
+            .bookmarks
+            .iter()
+            .map(|p| {
+                let label = p.to_string_lossy().into_owned();
+                (label, p.clone())
+            })
+            .collect();
+        self.modal = Modal::SelectList {
+            title: " Bookmarks ".to_string(),
+            items,
+            cursor: 0,
+            scroll: 0,
+        };
+    }
+
+    // ── Search ────────────────────────────────────────────────────────────────
+
+    pub fn open_search_dialog(&mut self) {
+        self.modal = Modal::Input {
+            title: "Search files (name contains)".to_string(),
+            value: String::new(),
+            action: InputAction::SearchQuery,
+        };
+    }
+
+    pub fn run_search(&mut self, query: &str) -> Result<()> {
+        if query.trim().is_empty() {
+            return Ok(());
+        }
+        let root = self.active_pane().current_dir.clone();
+        let q = query.to_lowercase();
+        let mut results: Vec<(String, std::path::PathBuf)> = Vec::new();
+
+        for entry in walkdir::WalkDir::new(&root)
+            .max_depth(8)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.depth() > 0)
+        {
+            if results.len() >= 500 {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.contains(&q) {
+                let display = entry
+                    .path()
+                    .strip_prefix(&root)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .into_owned();
+                results.push((display, entry.path().to_path_buf()));
+            }
+        }
+
+        if results.is_empty() {
+            self.status_msg = Some(format!("No results for '{query}'"));
+            return Ok(());
+        }
+
+        let n = results.len();
+        self.modal = Modal::SelectList {
+            title: format!(" Search: {query} ({n} results) "),
+            items: results,
+            cursor: 0,
+            scroll: 0,
+        };
+        Ok(())
+    }
+
+    // ── Archive ───────────────────────────────────────────────────────────────
+
+    pub fn extract_archive(&mut self) {
+        if self.active_op.is_some() {
+            self.status_msg = Some("Operation in progress…".to_string());
+            return;
+        }
+        let entry = match self.active_pane().current_entry().cloned() {
+            Some(e) if !e.is_dir => e,
+            _ => {
+                self.status_msg = Some("Select an archive file to extract".to_string());
+                return;
+            }
+        };
+        let dest = self.active_pane().current_dir.clone();
+        let name = entry.name.to_lowercase();
+        let supported = name.ends_with(".zip")
+            || name.ends_with(".tar.gz")
+            || name.ends_with(".tgz")
+            || name.ends_with(".tar.bz2")
+            || name.ends_with(".tbz2")
+            || name.ends_with(".tar.xz")
+            || name.ends_with(".tar");
+        if !supported {
+            self.status_msg = Some(format!(
+                "Unsupported format — supports: .zip .tar.gz .tgz .tar.bz2 .tar.xz .tar"
+            ));
+            return;
+        }
+        let fname = entry.name.clone();
+        let (tx, rx) = mpsc::channel::<OpMsg>();
+        let side = self.active_side;
+        std::thread::spawn(move || {
+            let _ = tx.send(OpMsg::Progress { file_name: fname.clone(), done: 0, total: 1 });
+            let result = extract_archive_cmd(&entry.path, &dest);
+            match result {
+                Ok(_) => { let _ = tx.send(OpMsg::Done { count: 1 }); }
+                Err(e) => { let _ = tx.send(OpMsg::Error(e.to_string())); }
+            }
+        });
+        self.active_op = Some(ActiveOp {
+            rx,
+            label: "Extracting".to_string(),
+            file_name: String::new(),
+            done: 0,
+            total: 1,
+            reload_sides: vec![side],
+            is_move: false,
+        });
+    }
+
+    pub fn open_create_archive_dialog(&mut self) {
+        let sources = self.selected_or_cursor_paths();
+        if sources.is_empty() {
+            self.status_msg = Some("Nothing selected".to_string());
+            return;
+        }
+        let dest_dir = self.active_pane().current_dir.clone();
+        let default_name = if sources.len() == 1 {
+            sources[0]
+                .file_name()
+                .map(|n| format!("{}.zip", n.to_string_lossy()))
+                .unwrap_or_else(|| "archive.zip".to_string())
+        } else {
+            "archive.zip".to_string()
+        };
+        self.modal = Modal::Input {
+            title: "Archive name  (.zip / .tar.gz / .tgz / .tar.bz2)".to_string(),
+            value: default_name,
+            action: InputAction::ArchiveName { sources, dest_dir },
+        };
+    }
+
+    // ── Chmod ─────────────────────────────────────────────────────────────────
+
+    pub fn open_chmod_dialog(&mut self) {
+        let is_ssh = match self.active_side {
+            Side::Left => self.left_source.source_label().is_some(),
+            Side::Right => self.right_source.source_label().is_some(),
+        };
+        if is_ssh {
+            self.status_msg = Some("chmod not supported for SSH panes".to_string());
+            return;
+        }
+        let targets = self.selected_or_cursor_paths();
+        if targets.is_empty() {
+            self.status_msg = Some("Nothing selected".to_string());
+            return;
+        }
+        let cur_perms = targets
+            .first()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    format!("{:o}", m.mode() & 0o777)
+                }
+                #[cfg(not(unix))]
+                { "644".to_string() }
+            })
+            .unwrap_or_else(|| "644".to_string());
+        self.modal = Modal::Input {
+            title: format!("Permissions (octal, e.g. 755)  —  {} file(s)", targets.len()),
+            value: cur_perms,
+            action: InputAction::Chmod { targets },
+        };
+    }
+
+    // ── Handle SelectList modal navigation ────────────────────────────────────
+
+    pub fn handle_select_list_key(&mut self, code: crossterm::event::KeyCode) -> Result<()> {
+        match &mut self.modal {
+            Modal::SelectList { cursor, items, scroll, .. } => {
+                let n = items.len();
+                match code {
+                    crossterm::event::KeyCode::Char('j') | crossterm::event::KeyCode::Down => {
+                        if *cursor + 1 < n {
+                            *cursor += 1;
+                            // scroll
+                            let c = *cursor;
+                            let s = scroll;
+                            if c >= *s + 20 { *s = c.saturating_sub(19); }
+                        }
+                    }
+                    crossterm::event::KeyCode::Char('k') | crossterm::event::KeyCode::Up => {
+                        if *cursor > 0 {
+                            *cursor -= 1;
+                            let c = *cursor;
+                            let s = scroll;
+                            if c < *s { *s = c; }
+                        }
+                    }
+                    crossterm::event::KeyCode::Delete | crossterm::event::KeyCode::Char('d') => {
+                        // Remove bookmark at cursor
+                        let c = *cursor;
+                        let path = items[c].1.clone();
+                        self.modal = Modal::None;
+                        self.bookmarks.retain(|b| b != &path);
+                        let _ = save_bookmarks(&self.bookmarks);
+                        self.status_msg = Some("Bookmark removed".to_string());
+                        return Ok(());
+                    }
+                    crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q') => {
+                        self.modal = Modal::None;
+                    }
+                    crossterm::event::KeyCode::Enter => {
+                        let path = {
+                            let Modal::SelectList { cursor, items, .. } = &self.modal else { return Ok(()); };
+                            items[*cursor].1.clone()
+                        };
+                        self.modal = Modal::None;
+                        // Navigate: if file, go to parent; if dir, go into it
+                        let target = if path.is_dir() { path } else {
+                            path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+                        };
+                        let side = self.active_side;
+                        let pane = match side {
+                            Side::Left => &mut self.left_pane,
+                            Side::Right => &mut self.right_pane,
+                        };
+                        pane.current_dir = target;
+                        pane.cursor = 0;
+                        pane.scroll_offset = 0;
+                        pane.filter.clear();
+                        self.reload_pane(side)?;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub fn connect_ssh_pane(&mut self, spec: &str) -> Result<()> {
@@ -1189,6 +1575,10 @@ impl App {
         if matches!(self.modal, Modal::Viewer { .. }) {
             return self.handle_viewer_key(code);
         }
+        if matches!(self.modal, Modal::SelectList { .. }) {
+            self.handle_select_list_key(code)?;
+            return Ok(true);
+        }
         // Help modal: any key closes it
         if matches!(self.modal, Modal::Help) {
             self.modal = Modal::None;
@@ -1216,7 +1606,7 @@ impl App {
                             self.status_msg = Some(format!("[Error] {e}"));
                         }
                     }
-                    Modal::None | Modal::Viewer { .. } | Modal::Help => {}
+                    Modal::None | Modal::Viewer { .. } | Modal::Help | Modal::SelectList { .. } => {}
                 }
             }
             KeyCode::Char('y') | KeyCode::Char('Y')
@@ -1323,6 +1713,78 @@ impl App {
                     self.active_pane_mut().selected.remove(&i);
                 }
                 self.status_msg = Some(format!("{n} items deselected"));
+            }
+            InputAction::GotoDir => {
+                let expanded = expand_tilde(value);
+                let path = std::path::PathBuf::from(&expanded);
+                if !path.exists() {
+                    return Err(anyhow::anyhow!("Path does not exist: {expanded}"));
+                }
+                let side = self.active_side;
+                let pane = match side {
+                    Side::Left => &mut self.left_pane,
+                    Side::Right => &mut self.right_pane,
+                };
+                pane.current_dir = path;
+                pane.cursor = 0;
+                pane.scroll_offset = 0;
+                pane.filter.clear();
+                self.reload_pane(side)?;
+            }
+            InputAction::Chmod { targets } => {
+                let mode = u32::from_str_radix(value.trim(), 8)
+                    .map_err(|_| anyhow::anyhow!("Invalid octal permissions: {}", value))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let n = targets.len();
+                    for path in &targets {
+                        let perms = std::fs::Permissions::from_mode(mode);
+                        std::fs::set_permissions(path, perms)
+                            .map_err(|e| anyhow::anyhow!("chmod {}: {e}", path.display()))?;
+                    }
+                    self.status_msg = Some(format!("Changed permissions to {value} on {n} file(s)"));
+                    let side = self.active_side;
+                    self.reload_pane(side)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (mode, targets);
+                    self.status_msg = Some("chmod not supported on this platform".to_string());
+                }
+            }
+            InputAction::ArchiveName { sources, dest_dir } => {
+                let archive_name = value.trim().to_string();
+                if archive_name.is_empty() {
+                    return Err(anyhow::anyhow!("Archive name cannot be empty"));
+                }
+                let archive_path = dest_dir.join(&archive_name);
+                let n = sources.len();
+                let (tx, rx) = mpsc::channel::<OpMsg>();
+                std::thread::spawn(move || {
+                    let _ = tx.send(OpMsg::Progress {
+                        file_name: archive_name.clone(),
+                        done: 0,
+                        total: 1,
+                    });
+                    let result = create_archive_cmd(&archive_path, &sources);
+                    match result {
+                        Ok(_) => { let _ = tx.send(OpMsg::Done { count: n }); }
+                        Err(e) => { let _ = tx.send(OpMsg::Error(e.to_string())); }
+                    }
+                });
+                self.active_op = Some(ActiveOp {
+                    rx,
+                    label: "Creating archive".to_string(),
+                    file_name: String::new(),
+                    done: 0,
+                    total: 1,
+                    reload_sides: vec![self.active_side],
+                    is_move: false,
+                });
+            }
+            InputAction::SearchQuery => {
+                self.run_search(value)?;
             }
         }
         Ok(())
@@ -1590,6 +2052,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ("s", "Sort"),
         ("@", "SSH"),
         ("\\", "Tree"),
+        ("g", "GoTo"),
+        ("y", "CpPath"),
+        ("i", "Info"),
+        ("b", "Bkmrk"),
+        ("B", "Bkmrks"),
+        ("Ctrl+F", "Search"),
+        ("x", "Extract"),
+        ("z", "Archive"),
+        ("p", "Chmod"),
+        ("D", "Trash"),
         ("Esc", "Term"),
         ("t", "Theme"),
         ("?", "Help"),
@@ -1628,6 +2100,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Modal::Help => {
             render_help_modal(frame, area, t);
+        }
+        Modal::SelectList { title, items, cursor, scroll } => {
+            render_select_list_modal(frame, area, title, items, *cursor, *scroll, t);
         }
     }
 }
@@ -1844,6 +2319,79 @@ fn render_viewer_modal(
         ),
     ]);
     frame.render_widget(Paragraph::new(hint), chunks[1]);
+}
+
+// ── SelectList modal ──────────────────────────────────────────────────────────
+
+fn render_select_list_modal(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    items: &[(String, std::path::PathBuf)],
+    cursor: usize,
+    scroll: usize,
+    t: Theme,
+) {
+    let popup = centered_rect(70, 24, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title.to_owned())
+        .title_alignment(Alignment::Center)
+        .style(Style::default().bg(ec(t.bg_pane)))
+        .border_style(Style::default().fg(ec(t.border_active)));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 2 {
+        return;
+    }
+
+    let list_height = (inner.height as usize).saturating_sub(1);
+    let visible = items.iter().skip(scroll).take(list_height);
+
+    for (i, (label, _)) in visible.enumerate() {
+        let row = Rect {
+            x: inner.x + 1,
+            y: inner.y + i as u16,
+            width: inner.width.saturating_sub(2),
+            height: 1,
+        };
+        let abs = scroll + i;
+        let style = if abs == cursor {
+            Style::default()
+                .fg(ec(t.cursor_fg))
+                .bg(ec(t.cursor_bg))
+        } else {
+            Style::default().fg(ec(t.file_normal))
+        };
+        let text = if abs == cursor {
+            format!(" ▶ {label}")
+        } else {
+            format!("   {label}")
+        };
+        frame.render_widget(Paragraph::new(Span::styled(text, style)), row);
+    }
+
+    // Hint bar at bottom
+    let hint_row = Rect {
+        x: inner.x,
+        y: inner.y + inner.height.saturating_sub(1),
+        width: inner.width,
+        height: 1,
+    };
+    let hint = Line::from(vec![
+        Span::styled(" Enter", Style::default().fg(ec(t.fkey_num))),
+        Span::styled(" Open  ", Style::default().fg(ec(t.fkey_name))),
+        Span::styled("d", Style::default().fg(ec(t.fkey_num))),
+        Span::styled(" Remove  ", Style::default().fg(ec(t.fkey_name))),
+        Span::styled("j/k", Style::default().fg(ec(t.fkey_num))),
+        Span::styled(" Navigate  ", Style::default().fg(ec(t.fkey_name))),
+        Span::styled("Esc", Style::default().fg(ec(t.fkey_num))),
+        Span::styled(" Close", Style::default().fg(ec(t.fkey_name))),
+    ]);
+    frame.render_widget(Paragraph::new(hint), hint_row);
 }
 
 // ── Help modal ───────────────────────────────────────────────────────────────
@@ -2501,6 +3049,158 @@ fn pattern_matches(pattern: &str, name: &str) -> bool {
         }
     }
     true
+}
+
+// ── Bookmark persistence ──────────────────────────────────────────────────────
+
+fn bookmarks_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(home)
+        .join(".config")
+        .join("ez")
+        .join("bookmarks.txt")
+}
+
+pub fn load_bookmarks() -> Vec<std::path::PathBuf> {
+    std::fs::read_to_string(bookmarks_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
+pub fn save_bookmarks(bookmarks: &[std::path::PathBuf]) -> Result<()> {
+    let p = bookmarks_path();
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let content = bookmarks
+        .iter()
+        .map(|b| b.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(p, content).map_err(|e| anyhow::anyhow!("save bookmarks: {e}"))
+}
+
+// ── Archive helpers ────────────────────────────────────────────────────────────
+
+fn extract_archive_cmd(archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let status = if name.ends_with(".zip") {
+        std::process::Command::new("unzip")
+            .args(["-o", &archive.to_string_lossy(), "-d", &dest.to_string_lossy()])
+            .output()
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        std::process::Command::new("tar")
+            .args(["-xzf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .output()
+    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
+        std::process::Command::new("tar")
+            .args(["-xjf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .output()
+    } else if name.ends_with(".tar.xz") {
+        std::process::Command::new("tar")
+            .args(["-xJf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .output()
+    } else {
+        std::process::Command::new("tar")
+            .args(["-xf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .output()
+    }
+    .map_err(|e| anyhow::anyhow!("extract command failed: {e}"))?;
+
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        return Err(anyhow::anyhow!("Extract failed: {stderr}"));
+    }
+    Ok(())
+}
+
+fn create_archive_cmd(
+    archive: &std::path::Path,
+    sources: &[std::path::PathBuf],
+) -> Result<()> {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    let mut cmd = if name.ends_with(".zip") {
+        let mut c = std::process::Command::new("zip");
+        c.arg("-r").arg(archive);
+        for s in sources { c.arg(s); }
+        c
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let mut c = std::process::Command::new("tar");
+        c.arg("-czf").arg(archive);
+        for s in sources { c.arg(s); }
+        c
+    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
+        let mut c = std::process::Command::new("tar");
+        c.arg("-cjf").arg(archive);
+        for s in sources { c.arg(s); }
+        c
+    } else {
+        let mut c = std::process::Command::new("tar");
+        c.arg("-cf").arg(archive);
+        for s in sources { c.arg(s); }
+        c
+    };
+
+    let out = cmd.output().map_err(|e| anyhow::anyhow!("create archive: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow::anyhow!("Archive failed: {stderr}"));
+    }
+    Ok(())
+}
+
+// ── Formatting helpers ────────────────────────────────────────────────────────
+
+fn human_size(bytes: u64) -> String {
+    const K: u64 = 1024;
+    if bytes < K {
+        format!("{bytes} B")
+    } else if bytes < K * K {
+        format!("{:.1} KB", bytes as f64 / K as f64)
+    } else if bytes < K * K * K {
+        format!("{:.1} MB", bytes as f64 / (K * K) as f64)
+    } else {
+        format!("{:.1} GB", bytes as f64 / (K * K * K) as f64)
+    }
+}
+
+fn entry_type_str(entry: &FileEntry) -> &'static str {
+    if entry.is_dir { "Directory" }
+    else if entry.is_symlink { "Symbolic link" }
+    else { "Regular file" }
+}
+
+fn format_permissions(mode: u32) -> String {
+    let m = mode & 0o777;
+    let bits = [
+        (m & 0o400 != 0, 'r'), (m & 0o200 != 0, 'w'), (m & 0o100 != 0, 'x'),
+        (m & 0o040 != 0, 'r'), (m & 0o020 != 0, 'w'), (m & 0o010 != 0, 'x'),
+        (m & 0o004 != 0, 'r'), (m & 0o002 != 0, 'w'), (m & 0o001 != 0, 'x'),
+    ];
+    let s: String = bits.iter().map(|&(set, c)| if set { c } else { '-' }).collect();
+    format!("-{s}")
+}
+
+fn expand_tilde(s: &str) -> String {
+    if s == "~" {
+        return std::env::var("HOME").unwrap_or_else(|_| s.to_string());
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        return format!("{home}/{rest}");
+    }
+    s.to_string()
 }
 
 // ── Extension trait for FileEntry date format ─────────────────────────────────
