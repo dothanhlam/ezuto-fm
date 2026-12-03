@@ -71,6 +71,7 @@ pub enum SideMode {
 struct RunningCmd {
     child: std::process::Child,
     rx: mpsc::Receiver<String>,
+    pgid: u32,
 }
 
 pub struct TerminalPanel {
@@ -131,12 +132,33 @@ impl TerminalPanel {
         }
     }
 
-    /// Kill the running process (SIGKILL).
+    /// Send SIGINT to the running process group (Ctrl+C behaviour).
+    /// Uses `kill -INT -<pgid>` so the signal reaches the entire group
+    /// (e.g. sh + node, sh + npm, etc.).
     pub fn kill_running(&mut self) {
+        if let Some(running) = &self.running {
+            #[cfg(unix)]
+            {
+                let pgid = running.pgid;
+                // Send SIGINT to the whole process group
+                let _ = std::process::Command::new("kill")
+                    .args(["-INT", &format!("-{pgid}")])
+                    .status();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = running.child.kill();
+            }
+        }
+        // poll_output will reap and clean up on the next event-loop tick
+    }
+
+    /// Force-kill the running process group with SIGKILL (no-questions-asked).
+    #[allow(dead_code)]
+    pub fn force_kill_running(&mut self) {
         if let Some(running) = &mut self.running {
             let _ = running.child.kill();
         }
-        // poll_output will reap and clean up on next tick
     }
 
     /// Returns `Some(new_cwd)` when a `cd` command succeeded, `None` otherwise.
@@ -187,14 +209,23 @@ impl TerminalPanel {
         // Spawn process; stream stdout+stderr via background threads
         use std::io::BufRead;
         use std::process::Stdio;
+        #[cfg(unix)]
+        use std::os::unix::process::CommandExt;
 
-        let spawn_result = std::process::Command::new("sh")
+        let mut command = std::process::Command::new("sh");
+        command
             .arg("-c")
             .arg(&cmd)
             .current_dir(&self.cwd)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+
+        // Put the child in its own process group so Ctrl+C (SIGINT) reaches
+        // the whole group (sh + any child it spawns, e.g. node, npm).
+        #[cfg(unix)]
+        command.process_group(0);
+
+        let spawn_result = command.spawn();
 
         match spawn_result {
             Ok(mut child) => {
@@ -234,7 +265,9 @@ impl TerminalPanel {
                 // drop tx so channel closes when both reader threads finish
                 drop(tx);
 
-                self.running = Some(RunningCmd { child, rx });
+                // pgid == child.id() because we used process_group(0)
+                let pgid = child.id();
+                self.running = Some(RunningCmd { child, rx, pgid });
                 self.is_running = true;
             }
             Err(e) => {
@@ -839,14 +872,25 @@ impl App {
                 term.input.pop();
             }
             KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl+C kills the running process instead of quitting the app
                 let term = match self.active_side {
                     Side::Left => &mut self.left_term,
                     Side::Right => &mut self.right_term,
                 };
                 if term.is_running {
+                    // Send SIGINT to the running process group
                     term.kill_running();
                     term.lines.push("[^C]".to_string());
+                    term.scroll_to_bottom();
+                } else {
+                    // No process running — cancel the current input line (shell-like)
+                    if !term.input.is_empty() {
+                        let dir = term.cwd.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        term.lines.push(format!("{dir}$ {}^C", term.input));
+                        term.input.clear();
+                        term.scroll_to_bottom();
+                    }
                 }
             }
             KeyCode::Char(c) => {
