@@ -2,13 +2,11 @@ mod config;
 pub use config::{load_config_theme, save_config_theme};
 
 mod tree;
-pub use tree::{TreeState, build_tree_nodes};
+pub use tree::{build_tree_nodes, TreeState};
 
 use std::io::{self, Stdout};
 use std::path::Path;
 use std::sync::{mpsc, Arc};
-
-use walkdir;
 
 use anyhow::Result;
 use crossterm::{
@@ -70,11 +68,18 @@ pub enum SideMode {
     Tree,
 }
 
+struct RunningCmd {
+    child: std::process::Child,
+    rx: mpsc::Receiver<String>,
+}
+
 pub struct TerminalPanel {
     pub cwd: std::path::PathBuf,
     pub lines: Vec<String>,
     pub input: String,
     pub scroll: usize,
+    pub is_running: bool,
+    running: Option<RunningCmd>,
 }
 
 impl TerminalPanel {
@@ -84,28 +89,75 @@ impl TerminalPanel {
             lines: Vec::new(),
             input: String::new(),
             scroll: 0,
+            is_running: false,
+            running: None,
         }
+    }
+
+    /// Drain any pending output lines from the running process.
+    /// Call on every event-loop tick for live streaming.
+    pub fn poll_output(&mut self) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        let mut got = false;
+        loop {
+            match running.rx.try_recv() {
+                Ok(line) => {
+                    self.lines.push(line);
+                    got = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Both reader threads finished — process has exited
+                    let code = running
+                        .child
+                        .wait()
+                        .ok()
+                        .and_then(|s| s.code())
+                        .unwrap_or(-1);
+                    if code != 0 {
+                        self.lines.push(format!("[exit {code}]"));
+                    }
+                    self.running = None;
+                    self.is_running = false;
+                    got = true;
+                    break;
+                }
+            }
+        }
+        if got {
+            self.scroll_to_bottom();
+        }
+    }
+
+    /// Kill the running process (SIGKILL).
+    pub fn kill_running(&mut self) {
+        if let Some(running) = &mut self.running {
+            let _ = running.child.kill();
+        }
+        // poll_output will reap and clean up on next tick
     }
 
     /// Returns `Some(new_cwd)` when a `cd` command succeeded, `None` otherwise.
     pub fn run_command(&mut self) -> Option<std::path::PathBuf> {
+        if self.is_running {
+            return None;
+        }
         let cmd = self.input.trim().to_string();
         self.input.clear();
         if cmd.is_empty() {
             return None;
         }
 
-        let prompt = format!(
-            "{}$ {}",
-            self.cwd
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            cmd
-        );
-        self.lines.push(prompt);
+        let dir_name = self
+            .cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.lines.push(format!("{dir_name}$ {cmd}"));
 
-        // Handle `cd` without spawning a shell
+        // `cd` is handled inline — no subprocess needed
         if let Some(path) = cmd.strip_prefix("cd").map(str::trim) {
             let new_dir = if path.is_empty() {
                 std::env::var("HOME")
@@ -126,30 +178,64 @@ impl TerminalPanel {
                 self.cwd = new_dir.clone();
                 self.scroll_to_bottom();
                 return Some(new_dir);
-            } else {
-                self.lines.push(format!("cd: {path}: No such directory"));
-                self.scroll_to_bottom();
-                return None;
             }
+            self.lines.push(format!("cd: {path}: No such directory"));
+            self.scroll_to_bottom();
+            return None;
         }
 
-        // Execute command synchronously (note: long-running cmds will block TUI)
-        let result = std::process::Command::new("sh")
+        // Spawn process; stream stdout+stderr via background threads
+        use std::io::BufRead;
+        use std::process::Stdio;
+
+        let spawn_result = std::process::Command::new("sh")
             .arg("-c")
             .arg(&cmd)
             .current_dir(&self.cwd)
-            .output();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
 
-        match result {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                for line in stdout.lines() {
-                    self.lines.push(line.to_string());
+        match spawn_result {
+            Ok(mut child) => {
+                let (tx, rx) = mpsc::channel::<String>();
+
+                if let Some(stdout) = child.stdout.take() {
+                    let tx1 = tx.clone();
+                    std::thread::spawn(move || {
+                        for line in std::io::BufReader::new(stdout).lines() {
+                            match line {
+                                Ok(l) => {
+                                    if tx1.send(l).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
                 }
-                for line in stderr.lines() {
-                    self.lines.push(format!("[err] {line}"));
+
+                if let Some(stderr) = child.stderr.take() {
+                    let tx2 = tx.clone();
+                    std::thread::spawn(move || {
+                        for line in std::io::BufReader::new(stderr).lines() {
+                            match line {
+                                Ok(l) => {
+                                    if tx2.send(l).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
                 }
+                // drop tx so channel closes when both reader threads finish
+                drop(tx);
+
+                self.running = Some(RunningCmd { child, rx });
+                self.is_running = true;
             }
             Err(e) => {
                 self.lines.push(format!("[error] {e}"));
@@ -160,8 +246,6 @@ impl TerminalPanel {
     }
 
     fn scroll_to_bottom(&mut self) {
-        // render clamps this via `.min(lines.len() - viewport)`, so a large
-        // value always shows the most recent output regardless of viewport size
         self.scroll = self.lines.len();
     }
 }
@@ -170,14 +254,21 @@ impl TerminalPanel {
 
 pub enum InputAction {
     Mkdir,
-    Rename { original_path: std::path::PathBuf },
+    Rename {
+        original_path: std::path::PathBuf,
+    },
     Filter,
     PatternSelect,
     PatternDeselect,
     ConnectSsh,
     GotoDir,
-    ArchiveName { sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf },
-    Chmod { targets: Vec<std::path::PathBuf> },
+    ArchiveName {
+        sources: Vec<std::path::PathBuf>,
+        dest_dir: std::path::PathBuf,
+    },
+    Chmod {
+        targets: Vec<std::path::PathBuf>,
+    },
     SearchQuery,
 }
 
@@ -219,6 +310,18 @@ pub enum Modal {
         cursor: usize,
         scroll: usize,
     },
+    // System information panel
+    SysInfo {
+        rows: Vec<SysRow>,
+    },
+}
+
+#[derive(Clone)]
+pub enum SysRow {
+    Header(String),
+    Blank,
+    Text { label: String, value: String },
+    Bar { label: String, used: u64, total: u64, unit: String },
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -226,8 +329,14 @@ pub enum Modal {
 // ── Background operation progress ────────────────────────────────────────────
 
 pub enum OpMsg {
-    Progress { file_name: String, done: usize, total: usize },
-    Done { count: usize },
+    Progress {
+        file_name: String,
+        done: usize,
+        total: usize,
+    },
+    Done {
+        count: usize,
+    },
     Error(String),
 }
 
@@ -295,14 +404,26 @@ impl App {
     }
 
     pub fn toggle_side_mode(&mut self, side: Side) {
-        let mode = match side {
-            Side::Left => &mut self.left_mode,
-            Side::Right => &mut self.right_mode,
-        };
-        *mode = match mode {
-            SideMode::Files => SideMode::Terminal,
-            SideMode::Terminal | SideMode::Tree => SideMode::Files,
-        };
+        match side {
+            Side::Left => match self.left_mode {
+                SideMode::Files => {
+                    self.left_term.cwd = self.left_pane.current_dir.clone();
+                    self.left_mode = SideMode::Terminal;
+                }
+                SideMode::Terminal | SideMode::Tree => {
+                    self.left_mode = SideMode::Files;
+                }
+            },
+            Side::Right => match self.right_mode {
+                SideMode::Files => {
+                    self.right_term.cwd = self.right_pane.current_dir.clone();
+                    self.right_mode = SideMode::Terminal;
+                }
+                SideMode::Terminal | SideMode::Tree => {
+                    self.right_mode = SideMode::Files;
+                }
+            },
+        }
     }
 
     pub fn active_is_terminal(&self) -> bool {
@@ -310,6 +431,12 @@ impl App {
             Side::Left => matches!(self.left_mode, SideMode::Terminal),
             Side::Right => matches!(self.right_mode, SideMode::Terminal),
         }
+    }
+
+    /// Drain output from both terminal panels. Call on every event-loop tick.
+    pub fn poll_terminal_output(&mut self) {
+        self.left_term.poll_output();
+        self.right_term.poll_output();
     }
 
     pub fn active_is_tree(&self) -> bool {
@@ -332,7 +459,11 @@ impl App {
         if let Some(op) = &mut self.active_op {
             loop {
                 match op.rx.try_recv() {
-                    Ok(OpMsg::Progress { file_name, done, total }) => {
+                    Ok(OpMsg::Progress {
+                        file_name,
+                        done,
+                        total,
+                    }) => {
                         op.file_name = file_name;
                         op.done = done;
                         op.total = total;
@@ -341,7 +472,11 @@ impl App {
                         self.status_msg = Some(format!(
                             "{} {} complete",
                             op.label,
-                            if count == 1 { "1 file".to_string() } else { format!("{count} files") }
+                            if count == 1 {
+                                "1 file".to_string()
+                            } else {
+                                format!("{count} files")
+                            }
                         ));
                         reload_sides = op.reload_sides.clone();
                         is_move = op.is_move;
@@ -407,7 +542,10 @@ impl App {
                     &self.left_tree.expanded,
                     self.left_source.as_ref(),
                 );
-                let cursor = nodes.iter().position(|n| n.path == current_dir).unwrap_or(0);
+                let cursor = nodes
+                    .iter()
+                    .position(|n| n.path == current_dir)
+                    .unwrap_or(0);
                 (nodes, cursor)
             }
             Side::Right => {
@@ -416,7 +554,10 @@ impl App {
                     &self.right_tree.expanded,
                     self.right_source.as_ref(),
                 );
-                let cursor = nodes.iter().position(|n| n.path == current_dir).unwrap_or(0);
+                let cursor = nodes
+                    .iter()
+                    .position(|n| n.path == current_dir)
+                    .unwrap_or(0);
                 (nodes, cursor)
             }
         };
@@ -547,7 +688,10 @@ impl App {
                     &self.left_tree.expanded,
                     self.left_source.as_ref(),
                 );
-                let cursor = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                let cursor = nodes
+                    .iter()
+                    .position(|n| n.path == cursor_path)
+                    .unwrap_or(0);
                 (nodes, cursor)
             }
             Side::Right => {
@@ -556,7 +700,10 @@ impl App {
                     &self.right_tree.expanded,
                     self.right_source.as_ref(),
                 );
-                let cursor = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                let cursor = nodes
+                    .iter()
+                    .position(|n| n.path == cursor_path)
+                    .unwrap_or(0);
                 (nodes, cursor)
             }
         };
@@ -625,7 +772,10 @@ impl App {
                     &self.left_tree.expanded,
                     self.left_source.as_ref(),
                 );
-                let c = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                let c = nodes
+                    .iter()
+                    .position(|n| n.path == cursor_path)
+                    .unwrap_or(0);
                 (nodes, c)
             }
             Side::Right => {
@@ -634,7 +784,10 @@ impl App {
                     &self.right_tree.expanded,
                     self.right_source.as_ref(),
                 );
-                let c = nodes.iter().position(|n| n.path == cursor_path).unwrap_or(0);
+                let c = nodes
+                    .iter()
+                    .position(|n| n.path == cursor_path)
+                    .unwrap_or(0);
                 (nodes, c)
             }
         };
@@ -684,6 +837,17 @@ impl App {
                     Side::Right => &mut self.right_term,
                 };
                 term.input.pop();
+            }
+            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+                // Ctrl+C kills the running process instead of quitting the app
+                let term = match self.active_side {
+                    Side::Left => &mut self.left_term,
+                    Side::Right => &mut self.right_term,
+                };
+                if term.is_running {
+                    term.kill_running();
+                    term.lines.push("[^C]".to_string());
+                }
             }
             KeyCode::Char(c) => {
                 if !modifiers.contains(KeyModifiers::CONTROL)
@@ -788,13 +952,18 @@ impl App {
                 match sort_key {
                     SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
                     SortKey::Ext => {
-                        let ea = a.path.extension()
+                        let ea = a
+                            .path
+                            .extension()
                             .map(|e| e.to_string_lossy().to_lowercase())
                             .unwrap_or_default();
-                        let eb = b.path.extension()
+                        let eb = b
+                            .path
+                            .extension()
                             .map(|e| e.to_string_lossy().to_lowercase())
                             .unwrap_or_default();
-                        ea.cmp(&eb).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        ea.cmp(&eb)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                     }
                     SortKey::Size => a.size.cmp(&b.size),
                     SortKey::Date => a.modified.cmp(&b.modified),
@@ -894,7 +1063,11 @@ impl App {
                 .map(|e| e.path.clone())
                 .collect()
         } else if let Some(e) = self.active_pane().current_entry() {
-            if e.name != ".." { vec![e.path.clone()] } else { vec![] }
+            if e.name != ".." {
+                vec![e.path.clone()]
+            } else {
+                vec![]
+            }
         } else {
             vec![]
         };
@@ -925,7 +1098,11 @@ impl App {
                 .map(|e| e.path.clone())
                 .collect()
         } else if let Some(e) = self.active_pane().current_entry() {
-            if e.name != ".." { vec![e.path.clone()] } else { vec![] }
+            if e.name != ".." {
+                vec![e.path.clone()]
+            } else {
+                vec![]
+            }
         } else {
             vec![]
         }
@@ -1032,7 +1209,11 @@ impl App {
     // ── Go to directory ───────────────────────────────────────────────────────
 
     pub fn open_goto_dialog(&mut self) {
-        let cur = self.active_pane().current_dir.to_string_lossy().into_owned();
+        let cur = self
+            .active_pane()
+            .current_dir
+            .to_string_lossy()
+            .into_owned();
         self.modal = Modal::Input {
             title: "Go to directory".to_string(),
             value: cur,
@@ -1072,9 +1253,9 @@ impl App {
         }
         lines.push(format!("  Type        {}", entry_type_str(&entry)));
         lines.push(format!(
-            "  Permissions {}  ({})",
+            "  Permissions {}  ({:o})",
             format_permissions(entry.permissions),
-            format!("{:o}", entry.permissions & 0o777)
+            entry.permissions & 0o777
         ));
         self.modal = Modal::Viewer {
             title: format!(" Info: {} ", entry.name),
@@ -1101,12 +1282,12 @@ impl App {
             Side::Right => self.right_source.source_label().is_some(),
         };
         if is_ssh {
-            self.status_msg = Some("Trash not supported for SSH panes — use d to delete".to_string());
+            self.status_msg =
+                Some("Trash not supported for SSH panes — use d to delete".to_string());
             return Ok(());
         }
         for path in &paths {
-            trash::delete(path)
-                .map_err(|e| anyhow::anyhow!("trash {}: {e}", path.display()))?;
+            trash::delete(path).map_err(|e| anyhow::anyhow!("trash {}: {e}", path.display()))?;
         }
         let n = paths.len();
         self.status_msg = Some(format!("Moved {n} item(s) to Trash"));
@@ -1136,7 +1317,8 @@ impl App {
 
     pub fn open_bookmarks_modal(&mut self) {
         if self.bookmarks.is_empty() {
-            self.status_msg = Some("No bookmarks yet — press b to add current directory".to_string());
+            self.status_msg =
+                Some("No bookmarks yet — press b to add current directory".to_string());
             return;
         }
         let items: Vec<(String, std::path::PathBuf)> = self
@@ -1234,20 +1416,29 @@ impl App {
             || name.ends_with(".tar.xz")
             || name.ends_with(".tar");
         if !supported {
-            self.status_msg = Some(format!(
+            self.status_msg = Some(
                 "Unsupported format — supports: .zip .tar.gz .tgz .tar.bz2 .tar.xz .tar"
-            ));
+                    .to_string(),
+            );
             return;
         }
         let fname = entry.name.clone();
         let (tx, rx) = mpsc::channel::<OpMsg>();
         let side = self.active_side;
         std::thread::spawn(move || {
-            let _ = tx.send(OpMsg::Progress { file_name: fname.clone(), done: 0, total: 1 });
+            let _ = tx.send(OpMsg::Progress {
+                file_name: fname.clone(),
+                done: 0,
+                total: 1,
+            });
             let result = extract_archive_cmd(&entry.path, &dest);
             match result {
-                Ok(_) => { let _ = tx.send(OpMsg::Done { count: 1 }); }
-                Err(e) => { let _ = tx.send(OpMsg::Error(e.to_string())); }
+                Ok(_) => {
+                    let _ = tx.send(OpMsg::Done { count: 1 });
+                }
+                Err(e) => {
+                    let _ = tx.send(OpMsg::Error(e.to_string()));
+                }
             }
         });
         self.active_op = Some(ActiveOp {
@@ -1309,78 +1500,184 @@ impl App {
                     format!("{:o}", m.mode() & 0o777)
                 }
                 #[cfg(not(unix))]
-                { "644".to_string() }
+                {
+                    "644".to_string()
+                }
             })
             .unwrap_or_else(|| "644".to_string());
         self.modal = Modal::Input {
-            title: format!("Permissions (octal, e.g. 755)  —  {} file(s)", targets.len()),
+            title: format!(
+                "Permissions (octal, e.g. 755)  —  {} file(s)",
+                targets.len()
+            ),
             value: cur_perms,
             action: InputAction::Chmod { targets },
         };
     }
 
+    // ── System info modal ─────────────────────────────────────────────────────
+
+    pub fn open_sysinfo(&mut self) {
+        use sysinfo::{Disks, System};
+        let mut sys = System::new_all();
+        sys.refresh_all();
+
+        let mut rows: Vec<SysRow> = Vec::new();
+
+        // ── Host / OS ──────────────────────────────────────────────────────────
+        rows.push(SysRow::Header("System".to_string()));
+        rows.push(SysRow::Text {
+            label: "Host".to_string(),
+            value: System::host_name().unwrap_or_else(|| "unknown".to_string()),
+        });
+        let arch = System::cpu_arch().unwrap_or_else(|| "?".to_string());
+        let os = format!(
+            "{} {} ({})",
+            System::name().unwrap_or_else(|| "?".to_string()),
+            System::os_version().unwrap_or_else(|| "?".to_string()),
+            arch,
+        );
+        rows.push(SysRow::Text { label: "OS".to_string(), value: os });
+        let uptime_secs = System::uptime();
+        let days = uptime_secs / 86400;
+        let hrs = (uptime_secs % 86400) / 3600;
+        let mins = (uptime_secs % 3600) / 60;
+        let uptime = if days > 0 {
+            format!("{}d {}h {}m", days, hrs, mins)
+        } else if hrs > 0 {
+            format!("{}h {}m", hrs, mins)
+        } else {
+            format!("{}m", mins)
+        };
+        rows.push(SysRow::Text { label: "Uptime".to_string(), value: uptime });
+        rows.push(SysRow::Blank);
+
+        // ── CPU ────────────────────────────────────────────────────────────────
+        rows.push(SysRow::Header("CPU".to_string()));
+        let n_cpu = sys.cpus().len();
+        let cpu_usage = sys.global_cpu_usage();
+        rows.push(SysRow::Bar {
+            label: format!("CPU ({} cores)", n_cpu),
+            used: cpu_usage as u64,
+            total: 100,
+            unit: "%".to_string(),
+        });
+        rows.push(SysRow::Blank);
+
+        // ── Memory ────────────────────────────────────────────────────────────
+        rows.push(SysRow::Header("Memory".to_string()));
+        rows.push(SysRow::Bar {
+            label: "RAM".to_string(),
+            used: sys.used_memory(),
+            total: sys.total_memory(),
+            unit: "B".to_string(),
+        });
+        if sys.total_swap() > 0 {
+            rows.push(SysRow::Bar {
+                label: "Swap".to_string(),
+                used: sys.used_swap(),
+                total: sys.total_swap(),
+                unit: "B".to_string(),
+            });
+        }
+        rows.push(SysRow::Blank);
+
+        // ── Disks ─────────────────────────────────────────────────────────────
+        let disks = Disks::new_with_refreshed_list();
+        if !disks.is_empty() {
+            rows.push(SysRow::Header("Disks".to_string()));
+            for disk in disks.list() {
+                let name = disk.mount_point().to_string_lossy().to_string();
+                let total = disk.total_space();
+                let avail = disk.available_space();
+                let used = total.saturating_sub(avail);
+                if total > 0 {
+                    rows.push(SysRow::Bar {
+                        label: name,
+                        used,
+                        total,
+                        unit: "B".to_string(),
+                    });
+                }
+            }
+        }
+
+        self.modal = Modal::SysInfo { rows };
+    }
+
     // ── Handle SelectList modal navigation ────────────────────────────────────
 
     pub fn handle_select_list_key(&mut self, code: crossterm::event::KeyCode) -> Result<()> {
-        match &mut self.modal {
-            Modal::SelectList { cursor, items, scroll, .. } => {
-                let n = items.len();
-                match code {
-                    crossterm::event::KeyCode::Char('j') | crossterm::event::KeyCode::Down => {
-                        if *cursor + 1 < n {
-                            *cursor += 1;
-                            // scroll
-                            let c = *cursor;
-                            let s = scroll;
-                            if c >= *s + 20 { *s = c.saturating_sub(19); }
-                        }
-                    }
-                    crossterm::event::KeyCode::Char('k') | crossterm::event::KeyCode::Up => {
-                        if *cursor > 0 {
-                            *cursor -= 1;
-                            let c = *cursor;
-                            let s = scroll;
-                            if c < *s { *s = c; }
-                        }
-                    }
-                    crossterm::event::KeyCode::Delete | crossterm::event::KeyCode::Char('d') => {
-                        // Remove bookmark at cursor
+        if let Modal::SelectList {
+            cursor,
+            items,
+            scroll,
+            ..
+        } = &mut self.modal
+        {
+            let n = items.len();
+            match code {
+                crossterm::event::KeyCode::Char('j') | crossterm::event::KeyCode::Down => {
+                    if *cursor + 1 < n {
+                        *cursor += 1;
+                        // scroll
                         let c = *cursor;
-                        let path = items[c].1.clone();
-                        self.modal = Modal::None;
-                        self.bookmarks.retain(|b| b != &path);
-                        let _ = save_bookmarks(&self.bookmarks);
-                        self.status_msg = Some("Bookmark removed".to_string());
-                        return Ok(());
+                        let s = scroll;
+                        if c >= *s + 20 {
+                            *s = c.saturating_sub(19);
+                        }
                     }
-                    crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q') => {
-                        self.modal = Modal::None;
-                    }
-                    crossterm::event::KeyCode::Enter => {
-                        let path = {
-                            let Modal::SelectList { cursor, items, .. } = &self.modal else { return Ok(()); };
-                            items[*cursor].1.clone()
-                        };
-                        self.modal = Modal::None;
-                        // Navigate: if file, go to parent; if dir, go into it
-                        let target = if path.is_dir() { path } else {
-                            path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
-                        };
-                        let side = self.active_side;
-                        let pane = match side {
-                            Side::Left => &mut self.left_pane,
-                            Side::Right => &mut self.right_pane,
-                        };
-                        pane.current_dir = target;
-                        pane.cursor = 0;
-                        pane.scroll_offset = 0;
-                        pane.filter.clear();
-                        self.reload_pane(side)?;
-                    }
-                    _ => {}
                 }
+                crossterm::event::KeyCode::Char('k') | crossterm::event::KeyCode::Up => {
+                    if *cursor > 0 {
+                        *cursor -= 1;
+                        let c = *cursor;
+                        let s = scroll;
+                        if c < *s {
+                            *s = c;
+                        }
+                    }
+                }
+                crossterm::event::KeyCode::Delete | crossterm::event::KeyCode::Char('d') => {
+                    // Remove bookmark at cursor
+                    let c = *cursor;
+                    let path = items[c].1.clone();
+                    self.modal = Modal::None;
+                    self.bookmarks.retain(|b| b != &path);
+                    let _ = save_bookmarks(&self.bookmarks);
+                    self.status_msg = Some("Bookmark removed".to_string());
+                    return Ok(());
+                }
+                crossterm::event::KeyCode::Esc | crossterm::event::KeyCode::Char('q') => {
+                    self.modal = Modal::None;
+                }
+                crossterm::event::KeyCode::Enter => {
+                    let path = {
+                        let Modal::SelectList { cursor, items, .. } = &self.modal else {
+                            return Ok(());
+                        };
+                        items[*cursor].1.clone()
+                    };
+                    self.modal = Modal::None;
+                    // Navigate: if file, go to parent; if dir, go into it
+                    let target = if path.is_dir() {
+                        path
+                    } else {
+                        path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+                    };
+                    let side = self.active_side;
+                    let pane = match side {
+                        Side::Left => &mut self.left_pane,
+                        Side::Right => &mut self.right_pane,
+                    };
+                    pane.current_dir = target;
+                    pane.cursor = 0;
+                    pane.scroll_offset = 0;
+                    pane.filter.clear();
+                    self.reload_pane(side)?;
+                }
+                _ => {}
             }
-            _ => {}
         }
         Ok(())
     }
@@ -1413,8 +1710,7 @@ impl App {
     }
 
     pub fn disconnect_ssh_pane(&mut self) {
-        let cwd = std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
         let side = self.active_side;
         match side {
             Side::Left => {
@@ -1584,6 +1880,11 @@ impl App {
             self.modal = Modal::None;
             return Ok(true);
         }
+        // SysInfo modal: any key closes it
+        if matches!(self.modal, Modal::SysInfo { .. }) {
+            self.modal = Modal::None;
+            return Ok(true);
+        }
         match code {
             KeyCode::Esc => {
                 self.modal = Modal::None;
@@ -1606,7 +1907,8 @@ impl App {
                             self.status_msg = Some(format!("[Error] {e}"));
                         }
                     }
-                    Modal::None | Modal::Viewer { .. } | Modal::Help | Modal::SelectList { .. } => {}
+                    Modal::None | Modal::Viewer { .. } | Modal::Help | Modal::SelectList { .. } | Modal::SysInfo { .. } => {
+                    }
                 }
             }
             KeyCode::Char('y') | KeyCode::Char('Y')
@@ -1704,7 +2006,7 @@ impl App {
                         .filter(|&i| {
                             pane.entries
                                 .get(i)
-                                .map_or(false, |e| pattern_matches(value, &e.name))
+                                .is_some_and(|e| pattern_matches(value, &e.name))
                         })
                         .collect()
                 };
@@ -1743,7 +2045,8 @@ impl App {
                         std::fs::set_permissions(path, perms)
                             .map_err(|e| anyhow::anyhow!("chmod {}: {e}", path.display()))?;
                     }
-                    self.status_msg = Some(format!("Changed permissions to {value} on {n} file(s)"));
+                    self.status_msg =
+                        Some(format!("Changed permissions to {value} on {n} file(s)"));
                     let side = self.active_side;
                     self.reload_pane(side)?;
                 }
@@ -1769,8 +2072,12 @@ impl App {
                     });
                     let result = create_archive_cmd(&archive_path, &sources);
                     match result {
-                        Ok(_) => { let _ = tx.send(OpMsg::Done { count: n }); }
-                        Err(e) => { let _ = tx.send(OpMsg::Error(e.to_string())); }
+                        Ok(_) => {
+                            let _ = tx.send(OpMsg::Done { count: n });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(OpMsg::Error(e.to_string()));
+                        }
                     }
                 });
                 self.active_op = Some(ActiveOp {
@@ -1809,11 +2116,16 @@ impl App {
                     Side::Left => Side::Right,
                     Side::Right => Side::Left,
                 };
-                let cross = self.left_source.source_label()
-                    != self.right_source.source_label();
+                let cross = self.left_source.source_label() != self.right_source.source_label();
                 let (src, dst) = match active {
-                    Side::Left => (Arc::clone(&self.left_source), Arc::clone(&self.right_source)),
-                    Side::Right => (Arc::clone(&self.right_source), Arc::clone(&self.left_source)),
+                    Side::Left => (
+                        Arc::clone(&self.left_source),
+                        Arc::clone(&self.right_source),
+                    ),
+                    Side::Right => (
+                        Arc::clone(&self.right_source),
+                        Arc::clone(&self.left_source),
+                    ),
                 };
                 let n = ops.len();
                 let (tx, rx) = mpsc::channel::<OpMsg>();
@@ -1823,7 +2135,11 @@ impl App {
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let _ = tx.send(OpMsg::Progress { file_name: fname, done: i, total: n });
+                        let _ = tx.send(OpMsg::Progress {
+                            file_name: fname,
+                            done: i,
+                            total: n,
+                        });
                         let result = if cross {
                             src.read_file(from).and_then(|d| dst.write_file(to, &d))
                         } else {
@@ -1852,11 +2168,16 @@ impl App {
                     Side::Left => Side::Right,
                     Side::Right => Side::Left,
                 };
-                let cross = self.left_source.source_label()
-                    != self.right_source.source_label();
+                let cross = self.left_source.source_label() != self.right_source.source_label();
                 let (src, dst) = match active {
-                    Side::Left => (Arc::clone(&self.left_source), Arc::clone(&self.right_source)),
-                    Side::Right => (Arc::clone(&self.right_source), Arc::clone(&self.left_source)),
+                    Side::Left => (
+                        Arc::clone(&self.left_source),
+                        Arc::clone(&self.right_source),
+                    ),
+                    Side::Right => (
+                        Arc::clone(&self.right_source),
+                        Arc::clone(&self.left_source),
+                    ),
                 };
                 let n = ops.len();
                 let (tx, rx) = mpsc::channel::<OpMsg>();
@@ -1866,7 +2187,11 @@ impl App {
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        let _ = tx.send(OpMsg::Progress { file_name: fname, done: i, total: n });
+                        let _ = tx.send(OpMsg::Progress {
+                            file_name: fname,
+                            done: i,
+                            total: n,
+                        });
                         let result = if cross {
                             src.read_file(from)
                                 .and_then(|d| dst.write_file(to, &d))
@@ -2010,7 +2335,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             let is_error = msg.starts_with("[Error]") || msg.starts_with("[err]");
             Line::from(Span::styled(
                 format!(" {msg}"),
-                Style::default().fg(if is_error { Color::LightRed } else { ec(t.title) }),
+                Style::default().fg(if is_error {
+                    Color::LightRed
+                } else {
+                    ec(t.title)
+                }),
             ))
         }
         None => {
@@ -2101,8 +2430,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Modal::Help => {
             render_help_modal(frame, area, t);
         }
-        Modal::SelectList { title, items, cursor, scroll } => {
+        Modal::SelectList {
+            title,
+            items,
+            cursor,
+            scroll,
+        } => {
             render_select_list_modal(frame, area, title, items, *cursor, *scroll, t);
+        }
+        Modal::SysInfo { rows } => {
+            render_sysinfo_modal(frame, area, rows, t);
         }
     }
 }
@@ -2165,26 +2502,30 @@ fn render_terminal_panel(
         .collect();
     frame.render_widget(Paragraph::new(visible), chunks[0]);
 
-    // Input line
-    let prompt = format!(
-        "{} $ ",
-        panel
+    // Input line — show spinner when running, prompt when idle
+    let input_line = if panel.is_running {
+        Line::from(vec![Span::styled(
+            " running…  ^C to cancel",
+            Style::default().bg(ec(t.bg_pane)).fg(ec(t.date)),
+        )])
+    } else {
+        let dir_name = panel
             .cwd
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    );
-    let input_line = Line::from(vec![
-        Span::styled(
-            prompt,
-            Style::default().bg(ec(t.bg_pane)).fg(ec(t.path_active)),
-        ),
-        Span::styled(
-            panel.input.clone(),
-            Style::default().bg(ec(t.bg_pane)).fg(ec(t.file_normal)),
-        ),
-        Span::styled("█", Style::default().fg(ec(t.cursor_bg))),
-    ]);
+            .unwrap_or_default();
+        Line::from(vec![
+            Span::styled(
+                format!("{dir_name} $ "),
+                Style::default().bg(ec(t.bg_pane)).fg(ec(t.path_active)),
+            ),
+            Span::styled(
+                panel.input.clone(),
+                Style::default().bg(ec(t.bg_pane)).fg(ec(t.file_normal)),
+            ),
+            Span::styled("█", Style::default().fg(ec(t.cursor_bg))),
+        ])
+    };
     frame.render_widget(Paragraph::new(input_line), chunks[1]);
 }
 
@@ -2360,9 +2701,7 @@ fn render_select_list_modal(
         };
         let abs = scroll + i;
         let style = if abs == cursor {
-            Style::default()
-                .fg(ec(t.cursor_fg))
-                .bg(ec(t.cursor_bg))
+            Style::default().fg(ec(t.cursor_fg)).bg(ec(t.cursor_bg))
         } else {
             Style::default().fg(ec(t.file_normal))
         };
@@ -2416,7 +2755,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, t: Theme) {
         .split(inner);
 
     fn key(k: &'static str, t: Theme) -> Span<'static> {
-        Span::styled(format!("{k:<8}"), Style::default().fg(ec(t.fkey_num)).bold())
+        Span::styled(
+            format!("{k:<8}"),
+            Style::default().fg(ec(t.fkey_num)).bold(),
+        )
     }
     fn desc(d: &'static str, t: Theme) -> Span<'static> {
         Span::styled(d, Style::default().fg(ec(t.file_normal)))
@@ -2431,11 +2773,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, t: Theme) {
         Line::from("")
     }
     fn row(k: &'static str, d: &'static str, t: Theme) -> Line<'static> {
-        Line::from(vec![
-            Span::raw("  "),
-            key(k, t),
-            desc(d, t),
-        ])
+        Line::from(vec![Span::raw("  "), key(k, t), desc(d, t)])
     }
 
     let left: Vec<Line> = vec![
@@ -2459,6 +2797,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, t: Theme) {
         row("\\", "Toggle tree view", t),
         blank(),
         head("System", t),
+        row("F2", "System info (CPU/RAM/Disk)", t),
         row("t", "Cycle theme", t),
         row("q / Ctrl+C", "Quit", t),
         row("?", "Show this help", t),
@@ -2530,29 +2869,35 @@ fn render_progress_overlay(frame: &mut Frame, area: Rect, op: &ActiveOp, t: Them
 
     // File name line
     let fname_text = if op.file_name.is_empty() {
-        format!(" Preparing…")
+        " Preparing…".to_string()
     } else {
         format!(" {}", op.file_name)
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(fname_text, Style::default().fg(ec(t.file_normal)))),
+        Paragraph::new(Span::styled(
+            fname_text,
+            Style::default().fg(ec(t.file_normal)),
+        )),
         chunks[0],
     );
 
     // Progress bar
     let bar_width = inner.width.saturating_sub(4) as usize;
-    let filled = if op.total > 0 {
-        op.done * bar_width / op.total
-    } else {
-        0
-    };
+    let filled = op
+        .done
+        .saturating_mul(bar_width)
+        .checked_div(op.total)
+        .unwrap_or(0);
     let bar_str = format!(
         " [{}{}]",
         "█".repeat(filled),
         "░".repeat(bar_width.saturating_sub(filled))
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(bar_str, Style::default().fg(ec(t.path_active)))),
+        Paragraph::new(Span::styled(
+            bar_str,
+            Style::default().fg(ec(t.path_active)),
+        )),
         chunks[1],
     );
 
@@ -2560,10 +2905,13 @@ fn render_progress_overlay(frame: &mut Frame, area: Rect, op: &ActiveOp, t: Them
     let count_text = if op.total > 1 {
         format!(" {} of {} files", op.done + 1, op.total)
     } else {
-        format!(" Working…")
+        " Working…".to_string()
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(count_text, Style::default().fg(Color::DarkGray))),
+        Paragraph::new(Span::styled(
+            count_text,
+            Style::default().fg(Color::DarkGray),
+        )),
         chunks[3],
     );
 }
@@ -2571,7 +2919,11 @@ fn render_progress_overlay(frame: &mut Frame, area: Rect, op: &ActiveOp, t: Them
 // ── Tree pane rendering ───────────────────────────────────────────────────────
 
 fn render_tree_pane(frame: &mut Frame, area: Rect, tree: &TreeState, active: bool, t: Theme) {
-    let border_color = ec(if active { t.border_active } else { t.border_inactive });
+    let border_color = ec(if active {
+        t.border_active
+    } else {
+        t.border_inactive
+    });
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" Directory Tree ")
@@ -2754,7 +3106,11 @@ fn col_layout(available: usize) -> ColWidths {
 
 fn build_header_line(w: &ColWidths, t: Theme, sort: SortKey) -> Line<'static> {
     let mark = |key: SortKey, label: &str| -> String {
-        if sort == key { format!("{label}▲") } else { label.to_string() }
+        if sort == key {
+            format!("{label}▲")
+        } else {
+            label.to_string()
+        }
     };
     Line::from(vec![
         Span::raw(" "),
@@ -2762,7 +3118,11 @@ fn build_header_line(w: &ColWidths, t: Theme, sort: SortKey) -> Line<'static> {
             pad_right(&mark(SortKey::Name, "Name"), w.name),
             Style::default()
                 .fg(ec(t.col_header))
-                .add_modifier(if sort == SortKey::Name { Modifier::BOLD } else { Modifier::empty() }),
+                .add_modifier(if sort == SortKey::Name {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
         Span::raw(" "),
         Span::styled(
@@ -3033,16 +3393,16 @@ fn pattern_matches(pattern: &str, name: &str) -> bool {
         }
         if i == 0 {
             // No leading `*`: segment must match at the start
-            if !n.starts_with(seg.as_ref() as &str) {
+            if !n.starts_with(seg) {
                 return false;
             }
             pos = seg.len();
         } else if i == segments.len() - 1 && !p.ends_with('*') {
             // No trailing `*`: segment must match at the end
-            if !n[pos..].ends_with(seg.as_ref() as &str) {
+            if !n[pos..].ends_with(seg) {
                 return false;
             }
-        } else if let Some(found) = n[pos..].find(seg.as_ref() as &str) {
+        } else if let Some(found) = n[pos..].find(seg) {
             pos += found + seg.len();
         } else {
             return false;
@@ -3093,23 +3453,48 @@ fn extract_archive_cmd(archive: &std::path::Path, dest: &std::path::Path) -> Res
 
     let status = if name.ends_with(".zip") {
         std::process::Command::new("unzip")
-            .args(["-o", &archive.to_string_lossy(), "-d", &dest.to_string_lossy()])
+            .args([
+                "-o",
+                &archive.to_string_lossy(),
+                "-d",
+                &dest.to_string_lossy(),
+            ])
             .output()
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         std::process::Command::new("tar")
-            .args(["-xzf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .args([
+                "-xzf",
+                &archive.to_string_lossy(),
+                "-C",
+                &dest.to_string_lossy(),
+            ])
             .output()
     } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
         std::process::Command::new("tar")
-            .args(["-xjf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .args([
+                "-xjf",
+                &archive.to_string_lossy(),
+                "-C",
+                &dest.to_string_lossy(),
+            ])
             .output()
     } else if name.ends_with(".tar.xz") {
         std::process::Command::new("tar")
-            .args(["-xJf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .args([
+                "-xJf",
+                &archive.to_string_lossy(),
+                "-C",
+                &dest.to_string_lossy(),
+            ])
             .output()
     } else {
         std::process::Command::new("tar")
-            .args(["-xf", &archive.to_string_lossy(), "-C", &dest.to_string_lossy()])
+            .args([
+                "-xf",
+                &archive.to_string_lossy(),
+                "-C",
+                &dest.to_string_lossy(),
+            ])
             .output()
     }
     .map_err(|e| anyhow::anyhow!("extract command failed: {e}"))?;
@@ -3121,10 +3506,7 @@ fn extract_archive_cmd(archive: &std::path::Path, dest: &std::path::Path) -> Res
     Ok(())
 }
 
-fn create_archive_cmd(
-    archive: &std::path::Path,
-    sources: &[std::path::PathBuf],
-) -> Result<()> {
+fn create_archive_cmd(archive: &std::path::Path, sources: &[std::path::PathBuf]) -> Result<()> {
     let name = archive
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
@@ -3133,26 +3515,36 @@ fn create_archive_cmd(
     let mut cmd = if name.ends_with(".zip") {
         let mut c = std::process::Command::new("zip");
         c.arg("-r").arg(archive);
-        for s in sources { c.arg(s); }
+        for s in sources {
+            c.arg(s);
+        }
         c
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         let mut c = std::process::Command::new("tar");
         c.arg("-czf").arg(archive);
-        for s in sources { c.arg(s); }
+        for s in sources {
+            c.arg(s);
+        }
         c
     } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
         let mut c = std::process::Command::new("tar");
         c.arg("-cjf").arg(archive);
-        for s in sources { c.arg(s); }
+        for s in sources {
+            c.arg(s);
+        }
         c
     } else {
         let mut c = std::process::Command::new("tar");
         c.arg("-cf").arg(archive);
-        for s in sources { c.arg(s); }
+        for s in sources {
+            c.arg(s);
+        }
         c
     };
 
-    let out = cmd.output().map_err(|e| anyhow::anyhow!("create archive: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| anyhow::anyhow!("create archive: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow::anyhow!("Archive failed: {stderr}"));
@@ -3176,19 +3568,32 @@ fn human_size(bytes: u64) -> String {
 }
 
 fn entry_type_str(entry: &FileEntry) -> &'static str {
-    if entry.is_dir { "Directory" }
-    else if entry.is_symlink { "Symbolic link" }
-    else { "Regular file" }
+    if entry.is_dir {
+        "Directory"
+    } else if entry.is_symlink {
+        "Symbolic link"
+    } else {
+        "Regular file"
+    }
 }
 
 fn format_permissions(mode: u32) -> String {
     let m = mode & 0o777;
     let bits = [
-        (m & 0o400 != 0, 'r'), (m & 0o200 != 0, 'w'), (m & 0o100 != 0, 'x'),
-        (m & 0o040 != 0, 'r'), (m & 0o020 != 0, 'w'), (m & 0o010 != 0, 'x'),
-        (m & 0o004 != 0, 'r'), (m & 0o002 != 0, 'w'), (m & 0o001 != 0, 'x'),
+        (m & 0o400 != 0, 'r'),
+        (m & 0o200 != 0, 'w'),
+        (m & 0o100 != 0, 'x'),
+        (m & 0o040 != 0, 'r'),
+        (m & 0o020 != 0, 'w'),
+        (m & 0o010 != 0, 'x'),
+        (m & 0o004 != 0, 'r'),
+        (m & 0o002 != 0, 'w'),
+        (m & 0o001 != 0, 'x'),
     ];
-    let s: String = bits.iter().map(|&(set, c)| if set { c } else { '-' }).collect();
+    let s: String = bits
+        .iter()
+        .map(|&(set, c)| if set { c } else { '-' })
+        .collect();
     format!("-{s}")
 }
 
@@ -3216,4 +3621,92 @@ impl FileEntryExt for FileEntry {
             Some(dt) => dt.format("%d/%m/%y %H:%M").to_string(),
         }
     }
+}
+
+// ── System info modal renderer ────────────────────────────────────────────────
+
+fn render_sysinfo_modal(frame: &mut Frame, area: Rect, rows: &[SysRow], t: Theme) {
+    let w = area.width.min(64);
+    let h = (rows.len() as u16 + 4).min(area.height - 2);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let modal_area = Rect::new(x, y, w, h);
+
+    frame.render_widget(Clear, modal_area);
+    let block = Block::default()
+        .title(" System Info ")
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ec(t.border_active)));
+    frame.render_widget(block, modal_area);
+
+    let inner = Rect::new(modal_area.x + 1, modal_area.y + 1, modal_area.width - 2, modal_area.height - 2);
+    let bar_width = (inner.width as usize).saturating_sub(22).max(10);
+
+    let mut lines: Vec<Line> = Vec::new();
+    for row in rows {
+        match row {
+            SysRow::Header(title) => {
+                lines.push(Line::from(Span::styled(
+                    format!(" {title} "),
+                    Style::default().fg(ec(t.cursor_bg)).add_modifier(Modifier::BOLD),
+                )));
+            }
+            SysRow::Blank => {
+                lines.push(Line::from(""));
+            }
+            SysRow::Text { label, value } => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {label:<12}"),
+                        Style::default().fg(ec(t.col_header)),
+                    ),
+                    Span::styled(value.as_str(), Style::default().fg(ec(t.file_normal))),
+                ]));
+            }
+            SysRow::Bar { label, used, total, unit } => {
+                let pct = if *total > 0 {
+                    (*used as f64 / *total as f64 * 100.0) as u64
+                } else {
+                    0
+                };
+                let filled = (bar_width * pct as usize / 100).min(bar_width);
+                let empty = bar_width - filled;
+                let bar: String = "█".repeat(filled) + &"░".repeat(empty);
+
+                let bar_color = if pct >= 90 {
+                    Color::LightRed
+                } else if pct >= 70 {
+                    Color::LightYellow
+                } else {
+                    ec(t.cursor_bg)
+                };
+
+                let value_str = if unit == "B" {
+                    format!("  {} / {}", human_size(*used), human_size(*total))
+                } else {
+                    format!("  {}%", pct)
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {label:<12}"),
+                        Style::default().fg(ec(t.col_header)),
+                    ),
+                    Span::styled(bar, Style::default().fg(bar_color)),
+                    Span::styled(value_str, Style::default().fg(ec(t.file_normal))),
+                ]));
+            }
+        }
+    }
+
+    // hint bar
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Any key to close",
+        Style::default().fg(ec(t.col_header)),
+    )));
+
+    let para = Paragraph::new(lines);
+    frame.render_widget(para, inner);
 }

@@ -10,10 +10,10 @@ use crossterm::{
 };
 use ez_core::theme::{cycle_theme, theme_name};
 use ez_fs::LocalFs;
-use std::sync::Arc;
 use ez_plugins::TextViewer;
 use ez_tui::{draw, load_config_theme, save_config_theme, setup_terminal, App, Modal};
 use ratatui::{backend::CrosstermBackend, Terminal};
+use std::sync::Arc;
 
 const PAGE_STEP: usize = 10;
 
@@ -34,8 +34,14 @@ impl Drop for TerminalGuard {
 fn main() -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     let mut args = std::env::args_os().skip(1);
-    let left_dir = args.next().map(PathBuf::from).unwrap_or_else(|| cwd.clone());
-    let right_dir = args.next().map(PathBuf::from).unwrap_or_else(|| cwd.clone());
+    let left_dir = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.clone());
+    let right_dir = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cwd.clone());
 
     load_config_theme();
 
@@ -61,12 +67,10 @@ fn install_panic_hook() {
 
 // ── Event loop ────────────────────────────────────────────────────────────────
 
-fn run_event_loop(
-    app: &mut App,
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-) -> Result<()> {
+fn run_event_loop(app: &mut App, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
     loop {
         // Poll background operations (non-blocking)
+        app.poll_terminal_output();
         app.poll_active_op()?;
 
         terminal.draw(|frame| draw(frame, app))?;
@@ -125,6 +129,7 @@ enum Action {
     ExtractArchive,
     CreateArchive,
     Chmod,
+    SysInfo,
 }
 
 fn action_for(key: KeyEvent) -> Option<Action> {
@@ -167,6 +172,7 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('x'), KM::NONE) => Some(Action::ExtractArchive),
         (Char('z'), KM::NONE) => Some(Action::CreateArchive),
         (Char('p'), KM::NONE) => Some(Action::Chmod),
+        (F(2), _) => Some(Action::SysInfo),
         (Esc, _) => Some(Action::ToggleTerminal),
         _ => None,
     }
@@ -189,19 +195,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<ControlFlow<()>> {
     }
 
     // Terminal mode: route all keys except Tab (pane switch) and Esc (exit terminal)
-    if app.active_is_terminal()
-        && key.code != KeyCode::Tab
-        && key.code != KeyCode::Esc
-    {
+    if app.active_is_terminal() && key.code != KeyCode::Tab && key.code != KeyCode::Esc {
         app.handle_terminal_key(key.code, key.modifiers);
         return Ok(ControlFlow::Continue(()));
     }
 
     // Tree mode: route navigation keys; \\ exits back to file mode
-    if app.active_is_tree()
-        && key.code != KeyCode::Tab
-        && key.code != KeyCode::Char('\\')
-    {
+    if app.active_is_tree() && key.code != KeyCode::Tab && key.code != KeyCode::Char('\\') {
         app.handle_tree_key(key.code);
         return Ok(ControlFlow::Continue(()));
     }
@@ -365,6 +365,9 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
         Action::Chmod => {
             app.open_chmod_dialog();
         }
+        Action::SysInfo => {
+            app.open_sysinfo();
+        }
         Action::ConnectSsh => {
             let is_ssh = match app.active_side {
                 ez_tui::Side::Left => app.left_source.source_label().is_some(),
@@ -394,7 +397,7 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
             stdin.write_all(text.as_bytes())?;
         }
         child.wait()?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {

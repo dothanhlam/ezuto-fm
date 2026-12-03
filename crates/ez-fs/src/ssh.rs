@@ -37,8 +37,7 @@ impl SshFs {
             .ok_or_else(|| anyhow::anyhow!("expected user@host, got: {spec}"))?;
 
         let addr = format!("{host}:{port}");
-        let tcp =
-            TcpStream::connect(&addr).with_context(|| format!("TCP connect to {addr}"))?;
+        let tcp = TcpStream::connect(&addr).with_context(|| format!("TCP connect to {addr}"))?;
 
         let mut sess = Session::new().context("create SSH session")?;
         sess.set_tcp_stream(tcp);
@@ -166,11 +165,7 @@ impl FileSource for SshFs {
 
             let mut entries: Vec<FileEntry> = raw
                 .into_iter()
-                .filter(|(p, _)| {
-                    p.file_name()
-                        .map(|n| n != ".")
-                        .unwrap_or(true)
-                })
+                .filter(|(p, _)| p.file_name().map(|n| n != ".").unwrap_or(true))
                 .map(|(p, stat)| Self::to_entry(p, &stat))
                 .collect();
 
@@ -227,9 +222,8 @@ impl FileSource for SshFs {
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         self.with_sftp(|sftp| {
-            sftp.rename(from, to, None).with_context(|| {
-                format!("sftp rename {} → {}", from.display(), to.display())
-            })
+            sftp.rename(from, to, None)
+                .with_context(|| format!("sftp rename {} → {}", from.display(), to.display()))
         })
     }
 

@@ -24,7 +24,11 @@ impl TreeNode {
             s.push_str(if has_line { "│   " } else { "    " });
         }
         if self.depth > 0 {
-            s.push_str(if self.is_last_child { "└── " } else { "├── " });
+            s.push_str(if self.is_last_child {
+                "└── "
+            } else {
+                "├── "
+            });
         }
         s
     }
