@@ -8,7 +8,7 @@
     \/___/  \/_______/ \/_____/  \/_/  \/_____/
                                                
  Dual-pane TUI file manager · Built with Rust
-v0.2.0  ·  MIT License  ·  Norton Commander style
+v0.2.1  ·  MIT License  ·  Norton Commander style
 ```
 
 > **⚠️ Alpha software.** Features may change. Always keep backups before running file operations.

@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "ez-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "ez-fs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "ez-plugins"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "ez-core",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "ez-tui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "ezuto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "crossterm",
