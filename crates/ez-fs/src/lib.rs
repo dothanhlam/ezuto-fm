@@ -1,6 +1,9 @@
 pub mod ssh;
 pub use ssh::SshFs;
 
+pub mod rclone;
+pub use rclone::{authenticate_gdrive, disconnect_gdrive, ensure_rclone, remote_exists, RcloneFs};
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::SystemTime;
