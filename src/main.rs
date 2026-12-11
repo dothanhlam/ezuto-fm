@@ -9,7 +9,7 @@ use crossterm::{
     terminal::{disable_raw_mode, LeaveAlternateScreen},
 };
 use ez_core::theme::{cycle_theme, theme_name};
-use ez_fs::{authenticate_gdrive, ensure_rclone, remote_exists, LocalFs, RcloneFs};
+use ez_fs::LocalFs;
 use ez_plugins::TextViewer;
 use ez_tui::{draw, load_config_theme, save_config_theme, setup_terminal, App, Modal};
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -130,7 +130,6 @@ enum Action {
     CreateArchive,
     Chmod,
     SysInfo,
-    ConnectDrive,
 }
 
 fn action_for(key: KeyEvent) -> Option<Action> {
@@ -174,7 +173,6 @@ fn action_for(key: KeyEvent) -> Option<Action> {
         (Char('z'), KM::NONE) => Some(Action::CreateArchive),
         (Char('p'), KM::NONE) => Some(Action::Chmod),
         (F(2), _) => Some(Action::SysInfo),
-        (Char('d'), KM::CONTROL) => Some(Action::ConnectDrive),
         (Esc, _) => Some(Action::ToggleTerminal),
         _ => None,
     }
@@ -370,10 +368,6 @@ fn apply(app: &mut App, action: Action) -> Result<ControlFlow<()>> {
         Action::SysInfo => {
             app.open_sysinfo();
         }
-        Action::ConnectDrive => {
-            apply_connect_drive(app)?;
-        }
-
         Action::ConnectSsh => {
             let is_ssh = match app.active_side {
                 ez_tui::Side::Left => app.left_source.source_label().is_some(),
@@ -434,115 +428,6 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
         let _ = text;
         Err(anyhow::anyhow!("clipboard not supported on this platform"))
     }
-}
-
-// ── Google Drive connect / disconnect ─────────────────────────────────────────
-
-fn apply_connect_drive(app: &mut App) -> Result<()> {
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-    use crossterm::{
-        execute,
-        terminal::{EnterAlternateScreen, LeaveAlternateScreen},
-    };
-    use ez_tui::Side;
-
-    // Check if the active pane is already a Drive pane → disconnect
-    let is_drive = match app.active_side {
-        Side::Left => app
-            .left_source
-            .source_label()
-            .map(|l| l.starts_with("ez-gdrive"))
-            .unwrap_or(false),
-        Side::Right => app
-            .right_source
-            .source_label()
-            .map(|l| l.starts_with("ez-gdrive"))
-            .unwrap_or(false),
-    };
-
-    if is_drive {
-        // Disconnect: switch back to LocalFs
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        match app.active_side {
-            Side::Left => {
-                app.left_source = std::sync::Arc::new(LocalFs);
-                app.navigate_to(Side::Left, cwd)?;
-            }
-            Side::Right => {
-                app.right_source = std::sync::Arc::new(LocalFs);
-                app.navigate_to(Side::Right, cwd)?;
-            }
-        }
-        app.status_msg = Some("Google Drive disconnected".to_string());
-        return Ok(());
-    }
-
-    // Check rclone installed
-    if let Err(e) = ensure_rclone() {
-        app.status_msg = Some(format!("[Drive] {e}"));
-        return Ok(());
-    }
-
-    // If already authenticated, connect immediately
-    if remote_exists("ez-gdrive") {
-        match RcloneFs::new() {
-            Ok(fs) => {
-                let root = PathBuf::from("/");
-                match app.active_side {
-                    Side::Left => {
-                        app.left_source = std::sync::Arc::new(fs);
-                        app.navigate_to(Side::Left, root)?;
-                    }
-                    Side::Right => {
-                        app.right_source = std::sync::Arc::new(fs);
-                        app.navigate_to(Side::Right, root)?;
-                    }
-                }
-                app.status_msg = Some("Google Drive connected — Ctrl+D to disconnect".to_string());
-            }
-            Err(e) => {
-                app.status_msg = Some(format!("[Drive] {e}"));
-            }
-        }
-        return Ok(());
-    }
-
-    // Need to authenticate — suspend TUI, run browser auth, resume
-    disable_raw_mode()?;
-    execute!(std::io::stdout(), LeaveAlternateScreen)?;
-
-    let auth_result = authenticate_gdrive();
-
-    enable_raw_mode()?;
-    execute!(std::io::stdout(), EnterAlternateScreen)?;
-
-    match auth_result {
-        Err(e) => {
-            app.status_msg = Some(format!("[Drive] auth failed: {e}"));
-        }
-        Ok(()) => match RcloneFs::new() {
-            Ok(fs) => {
-                let root = PathBuf::from("/");
-                match app.active_side {
-                    Side::Left => {
-                        app.left_source = std::sync::Arc::new(fs);
-                        app.navigate_to(Side::Left, root)?;
-                    }
-                    Side::Right => {
-                        app.right_source = std::sync::Arc::new(fs);
-                        app.navigate_to(Side::Right, root)?;
-                    }
-                }
-                app.status_msg =
-                    Some("Google Drive connected — Ctrl+D to disconnect".to_string());
-            }
-            Err(e) => {
-                app.status_msg = Some(format!("[Drive] {e}"));
-            }
-        },
-    }
-
-    Ok(())
 }
 
 fn open_external(path: &std::path::Path) -> Result<()> {

@@ -100,15 +100,6 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 - Full file browsing and operations over SFTP
 - Press `@` again on a connected pane to disconnect
 
-**Google Drive**
-
-- `Ctrl+D` connect the active pane to Google Drive
-- First use opens a browser for Google sign-in (powered by [rclone](https://rclone.org))
-- Subsequent launches reconnect instantly — no re-login needed
-- Browse, copy, move, rename, delete files just like local
-- Press `Ctrl+D` again on a Drive pane to disconnect
-- Requires rclone: `brew install rclone`
-
 **Terminal pane**
 
 - `Esc` toggle the active pane between file browser and terminal
@@ -162,7 +153,6 @@ Inspired by Norton Commander and Midnight Commander — keyboard-driven, fast, a
 | `p`             | Change permissions (chmod)                    |
 | `\`             | Toggle tree view                              |
 | `@`             | Connect / disconnect SSH pane                 |
-| `Ctrl+D`        | Connect / disconnect Google Drive pane        |
 | `Esc`           | Toggle file pane ↔ terminal                   |
 | `t`             | Cycle theme                                   |
 | `?`             | Help screen                                   |
@@ -243,7 +233,7 @@ ezuto-fm/
 ├── src/main.rs          # entry point, event loop, Action enum, key dispatch
 ├── crates/
 │   ├── ez-core/         # FileSource/FileViewer traits, FileEntry, themes
-│   ├── ez-fs/           # LocalFs + SshFs (SFTP) + RcloneFs (Google Drive)
+│   ├── ez-fs/           # LocalFs + SshFs (SFTP via ssh2)
 │   ├── ez-tui/          # App, Modal, draw(), tree view, terminal panel
 │   └── ez-plugins/      # TextViewer and future viewer plugins
 └── xtask/               # CI runner (fmt + clippy + test)

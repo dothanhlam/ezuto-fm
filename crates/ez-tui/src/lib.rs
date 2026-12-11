@@ -1058,20 +1058,6 @@ impl App {
         self.reload_pane(side)
     }
 
-    /// Navigate a specific side to an arbitrary path and reload.
-    pub fn navigate_to(&mut self, side: Side, path: std::path::PathBuf) -> Result<()> {
-        let pane = match side {
-            Side::Left => &mut self.left_pane,
-            Side::Right => &mut self.right_pane,
-        };
-        pane.current_dir = path;
-        pane.cursor = 0;
-        pane.scroll_offset = 0;
-        pane.selected.clear();
-        pane.filter.clear();
-        self.reload_pane(side)
-    }
-
     pub fn toggle_hidden(&mut self) -> Result<()> {
         let side = self.active_side;
         match side {
